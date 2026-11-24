@@ -172,6 +172,10 @@ function userError(data, status, path) {
     INVALID_SCENARIO: "Выберите доступный сценарий тестовой оплаты.",
     REQUIRED_FIELDS: "Заполните все обязательные поля.",
     REASON_REQUIRED: "Укажите причину отклонения заявки.",
+    INVALID_INN: "Укажите ИНН: 10 или 12 цифр.",
+    INVALID_OGRN: "Укажите ОГРН: 13 или 15 цифр.",
+    INVALID_BIK: "Укажите БИК: 9 цифр.",
+    INVALID_ACCOUNT: "Укажите расчётный счёт: 20 цифр.",
     INCOMPLETE_OFFER:
       "Заполните название, описание, город, категорию, цену и количество билетов перед публикацией.",
     INVALID_AMOUNT_OR_CAPACITY:
@@ -647,7 +651,7 @@ function permittedViews() {
       ? ["catalog", "cart", "orders"]
       : user.role === "vendor"
         ? ["catalog", "applications", "offers", "sales"]
-        : ["catalog", "applications", "offers", "orders", "sales"];
+        : ["catalog", "applications", "offers", "orders", "sales", "admin"];
 }
 async function load(openOrder) {
   const permitted = permittedViews();
@@ -662,6 +666,7 @@ async function load(openOrder) {
     applications: "Заявки на события",
     offers: "Мои события",
     sales: "Продажи",
+    admin: "Панель администратора",
   }[view];
   $("hero").hidden = view !== "catalog";
   $("catalog-tools").hidden = view !== "catalog";
@@ -673,6 +678,7 @@ async function load(openOrder) {
     applications: "От хорошей идеи до события на карте города.",
     offers: "Наполните карточки событий и откройте продажи.",
     sales: "Результаты ваших событий и проверка билетов на входе.",
+    admin: "Заявки вендоров и контроль каталога.",
   }[view];
   document.title = $("title").textContent + " · НетДосуга";
   document
@@ -700,7 +706,20 @@ async function load(openOrder) {
         })
       : "";
   $("content").className = view;
+  $("catalog-summary").textContent = "";
   loadingState();
+  if (view === "admin") {
+    try {
+      await renderAdmin();
+    } catch (error) {
+      $("content").replaceChildren();
+      emptyState("Не удалось загрузить раздел", "Проверьте соединение и попробуйте ещё раз.", load, "Попробовать снова");
+      throw error;
+    } finally {
+      $("content").setAttribute("aria-busy", "false");
+    }
+    return;
+  }
   let data;
   try {
     const [payload, cart] = await Promise.all([
@@ -723,14 +742,14 @@ async function load(openOrder) {
   $("content").replaceChildren();
   if (view === "catalog") {
     const search = $("search").value.trim().toLocaleLowerCase("ru");
-    const offers = (data.offers || []).filter((offer) => !search || [offer.title, offer.description, offer.city, offer.category].join(" ").toLocaleLowerCase("ru").includes(search));
+    const offers = (data.offers || []).filter((offer) => !search || [offer.title, offer.description, offer.city, offer.category, offer.schedule].join(" ").toLocaleLowerCase("ru").includes(search));
     $("catalog-summary").textContent = offers.length ? "Событий: " + offers.length : "";
     for (const offer of offers) {
       const r = row(
         offer.title,
         offer.city + " · " + offer.category,
       );
-      r.row.prepend(eventImage(offer));
+      r.row.prepend(eventImage({ ...offer, image_url: offer.image_url || offer.photo_path }));
       r.info.className = "event-body";
       r.info.querySelector(".muted").className = "event-meta";
       r.info.prepend(r.info.querySelector(".event-meta"));
@@ -751,7 +770,8 @@ async function load(openOrder) {
       const facts = node("p", undefined, "event-facts");
       facts.append(node("span", eventDate(offer.starts_at), "event-when"), node("span", offer.venue || "Площадка уточняется", "event-venue"));
       r.info.insertBefore(facts, bottom);
-      const detail = button("О событии", () => showEvent(offer, qty));
+      if (offer.schedule) r.info.insertBefore(node("p", "Расписание: " + offer.schedule, "muted"), bottom);
+      const detail = button("О событии", () => showEvent({ ...offer, image_url: offer.image_url || offer.photo_path }, qty));
       detail.className = "event-detail-button";
       r.info.insertBefore(detail, bottom);
       if (user && user.role !== "customer") {
@@ -976,6 +996,12 @@ async function load(openOrder) {
           statusText(app.status),
       );
       statusBadge(r.info, app.status);
+      r.info.append(
+        node("p", "ИНН: " + (app.inn || "—") + " · ОГРН: " + (app.ogrn || "—")),
+        node("p", "Адрес: " + (app.address || "—")),
+        node("p", "Контакт: " + (app.contact_person || "—")),
+        node("p", "БИК: " + (app.bik || "—") + " · Счёт: " + (app.account || "—")),
+      );
       if (app.reason) r.info.append(node("p", app.reason, "muted"));
       if (user?.role === "admin" && app.status === "PENDING") {
         r.actions.append(
@@ -1018,13 +1044,14 @@ async function load(openOrder) {
           offer.capacity,
       );
       statusBadge(r.info, offer.status);
-      if (user?.role !== "vendor") continue;
+      if (user?.role !== "vendor" && user?.role !== "admin") continue;
       const form = node("form", undefined, "edit");
       for (const [name, label, type] of [
         ["title", "Название", "text"],
         ["description", "Описание", "text"],
         ["city", "Город", "text"],
         ["category", "Категория", "text"],
+        ["schedule", "Расписание", "text"],
         ["price_cents", "Цена, ₽", "number"],
         ["capacity", "Количество мест", "number"],
       ]) {
@@ -1038,7 +1065,7 @@ async function load(openOrder) {
             ? Number(offer[name] || 0) / 100
             : (offer[name] ?? "");
         if (name === "price_cents") input.step = "0.01";
-        input.required = true;
+        input.required = name !== "schedule";
         if (type === "number") {
           input.min = name === "price_cents" ? "0.01" : String(Math.max(0, Number(offer.capacity || 0) - Number(offer.available || 0)));
           input.max = name === "price_cents" ? "1000000" : "100000";
@@ -1060,7 +1087,7 @@ async function load(openOrder) {
       // Presentation only: retain the same inputs and native FormData contract.
       for (const [heading, names] of [
         ["Основное", ["title", "category", "description"]],
-        ["Место и время", ["starts_at", "city", "venue", "address"]],
+        ["Место и время", ["starts_at", "schedule", "city", "venue", "address"]],
         ["Билеты", ["price_cents", "capacity"]],
         ["Фотография", ["image_url"]],
       ]) {
@@ -1088,6 +1115,20 @@ async function load(openOrder) {
           mutate("offers/" + idpath(offer.id) + "/publish"),
         ),
       );
+      const photo = node("input");
+      photo.type = "file";
+      photo.accept = "image/jpeg,image/png";
+      photo.setAttribute("aria-label", "Фото для " + offer.title);
+      r.info.append(photo);
+      r.actions.append(
+        button("Загрузить фото", () => uploadOfferPhoto(offer.id, photo)),
+      );
+      if (offer.status === "PUBLISHED" && user?.role === "admin")
+        r.actions.append(
+          button("Снять с продажи", () =>
+            mutate("offers/" + idpath(offer.id) + "/unpublish"),
+          ),
+        );
     }
   }
   if (view === "sales") {
