@@ -2,3 +2,4 @@
 *.test
 /service
 .env
+/business-deliveries.jsonl

@@ -14,6 +14,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"io"
+	"mime"
 	"net/http"
 	"os"
 	"strings"
@@ -56,6 +57,8 @@ func (g *gateway) shop(operation string) http.HandlerFunc {
 			g.recordShop(ctx, operation, r.Method, r.Pattern, responseStatus, started, requestPayload, responsePayload)
 		}()
 		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Referrer-Policy", "no-referrer")
 		hostname, _ := os.Hostname()
 		w.Header().Set("X-Gateway-Instance", hostname)
 		fail := func(httpCode int, code, message string) {
@@ -65,18 +68,37 @@ func (g *gateway) shop(operation string) http.HandlerFunc {
 			w.WriteHeader(httpCode)
 			json.NewEncoder(w).Encode(map[string]any{"demo": true, "code": code, "message": message, "trace_id": traceID})
 		}
-		if !mutationGuard(r) {
+		callback := operation == "payments.sber_callback"
+		if !callback && !mutationGuard(r) {
 			fail(403, "FORBIDDEN", "Запрос с другого сайта запрещён")
 			return
 		}
 		body := map[string]any{}
-		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 65536))
+		limit := int64(65536)
+		if callback {
+			limit = 4096
+			mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+			if err != nil || mediaType != "application/json" || r.URL.RawQuery != "" {
+				fail(400, "INVALID_ARGUMENT", "expected callback JSON")
+				return
+			}
+		}
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 		if err != nil {
 			fail(400, "INVALID_ARGUMENT", "request body exceeds limit")
 			return
 		}
-		if len(strings.TrimSpace(string(raw))) > 0 {
-			if err := json.Unmarshal(raw, &body); err != nil || body == nil {
+		if callback {
+			var valid bool
+			body, valid = decodeSberCallback(raw)
+			if !valid {
+				fail(400, "INVALID_ARGUMENT", "invalid callback JSON")
+				return
+			}
+		} else if len(strings.TrimSpace(string(raw))) > 0 {
+			decoder := json.NewDecoder(strings.NewReader(string(raw)))
+			decoder.UseNumber()
+			if err := decoder.Decode(&body); err != nil || body == nil || decoder.Decode(&struct{}{}) != io.EOF {
 				fail(400, "INVALID_ARGUMENT", "expected one JSON object")
 				return
 			}
@@ -97,10 +119,14 @@ func (g *gateway) shop(operation string) http.HandlerFunc {
 		}
 		callCtx, cancel := context.WithTimeout(ctx, deadline)
 		defer cancel()
-		if cookie, err := r.Cookie("nd_session"); err == nil {
+		if cookie, err := r.Cookie("nd_session"); !callback && err == nil {
 			callCtx = metadata.AppendToOutgoingContext(callCtx, "authorization", "Bearer "+cookie.Value)
 		}
-		result, err := g.client.Shop(callCtx, &api.ShopRequest{Operation: operation, Id: r.PathValue("id"), BodyJson: string(encoded), IdempotencyKey: r.Header.Get("Idempotency-Key")})
+		key := r.Header.Get("Idempotency-Key")
+		if callback {
+			key = ""
+		}
+		result, err := g.client.Shop(callCtx, &api.ShopRequest{Operation: operation, Id: r.PathValue("id"), BodyJson: string(encoded), IdempotencyKey: key})
 		if err != nil {
 			if status.Code(err) == codes.DeadlineExceeded {
 				fail(504, "DEADLINE_EXCEEDED", "business dependency timed out")
@@ -113,6 +139,13 @@ func (g *gateway) shop(operation string) http.HandlerFunc {
 		if result.Status < 200 || result.Status > 599 || json.Unmarshal([]byte(result.BodyJson), &response) != nil || response == nil {
 			fail(502, "DEPENDENCY_ERROR", "invalid business response")
 			return
+		}
+		if !validPaymentLinks(response) {
+			fail(502, "DEPENDENCY_ERROR", "invalid payment response")
+			return
+		}
+		if callback && result.Status < 300 {
+			response = map[string]any{"accepted": true}
 		}
 		response["demo"], response["trace_id"] = true, traceID
 		w.Header().Set("X-Order-Instance", result.InstanceId)
@@ -132,8 +165,11 @@ func (g *gateway) registerShop(mux *http.ServeMux, metrics *observe.HTTPMetrics)
 	for route, operation := range shopRoutes {
 		mux.Handle(route, metrics.Wrap(strings.SplitN(route, " ", 2)[1], g.shop(operation)))
 	}
+	mux.Handle("POST /api/v1/payments/sber/callback", metrics.Wrap("/api/v1/payments/sber/callback", g.shop("payments.sber_callback")))
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Referrer-Policy", "no-referrer")
 		data, _ := webFiles.ReadFile("web/index.html")
 		w.Write(data)
 	})

@@ -2,8 +2,8 @@
   "openapi": "3.0.3",
   "info": {
     "title": "Netdosuga local ticket office",
-    "version": "3.0.0",
-    "description": "Synthetic infrastructure demo. Requires APP_ENV=local and MOCK_MODE=true."
+    "version": "4.0.0",
+    "description": "Local ticket office with explicit mock or Sber test payment mode. No production payments or card collection."
   },
   "paths": {
     "/api/v1/demo/orders": {
@@ -3174,13 +3174,14 @@
           {
             "session": []
           }
-        ]
+        ],
+        "description": "Checks owner/role before reconciling a saved payment or refund. Never treats browser parameters as payment confirmation."
       }
     },
     "/api/v1/shop/orders/{id}/pay": {
       "post": {
         "operationId": "orders_pay",
-        "summary": "orders.pay",
+        "summary": "Start or resume the persisted payment attempt",
         "parameters": [
           {
             "name": "id",
@@ -3194,7 +3195,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Operation completed",
+            "description": "Authoritative order snapshot; may contain a pending payment and validated hosted-page URL.",
             "headers": {
               "X-Gateway-Instance": {
                 "description": "Serving replica hostname",
@@ -3213,6 +3214,23 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/OrderResult"
+                },
+                "examples": {
+                  "bankPending": {
+                    "summary": "Waiting for hosted-page payment and server confirmation",
+                    "value": {
+                      "demo": true,
+                      "trace_id": "00000000000000000000000000000000",
+                      "order": {
+                        "status": "RESERVED",
+                        "payment": {
+                          "provider": "sber",
+                          "environment": "test",
+                          "status": "PENDING"
+                        }
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -3242,7 +3260,7 @@
             }
           },
           "400": {
-            "description": "Invalid argument or missing identity/key",
+            "description": "INVALID_ARGUMENT or SCENARIO_NOT_ALLOWED; clients cannot choose amount, provider, return URL or financial result.",
             "headers": {
               "X-Gateway-Instance": {
                 "description": "Serving replica hostname",
@@ -3261,6 +3279,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/BusinessError"
+                },
+                "examples": {
+                  "bankScenarioRejected": {
+                    "value": {
+                      "demo": true,
+                      "trace_id": "00000000000000000000000000000000",
+                      "code": "SCENARIO_NOT_ALLOWED",
+                      "message": "Test scenarios are unavailable for this payment provider."
+                    }
+                  }
                 }
               }
             }
@@ -3314,7 +3342,7 @@
             }
           },
           "409": {
-            "description": "Invalid state or insufficient capacity",
+            "description": "Order/reservation state changed or payment/refund result remains unresolved.",
             "headers": {
               "X-Gateway-Instance": {
                 "description": "Serving replica hostname",
@@ -3333,12 +3361,22 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/BusinessError"
+                },
+                "examples": {
+                  "reservationExpired": {
+                    "value": {
+                      "demo": true,
+                      "trace_id": "00000000000000000000000000000000",
+                      "code": "RESERVATION_EXPIRED",
+                      "message": "Reservation expired."
+                    }
+                  }
                 }
               }
             }
           },
           "502": {
-            "description": "Dependency failed",
+            "description": "Provider failed or timed out. The outcome may be unknown; refresh the existing order instead of assuming no debit.",
             "headers": {
               "X-Gateway-Instance": {
                 "description": "Serving replica hostname",
@@ -3362,7 +3400,7 @@
             }
           },
           "504": {
-            "description": "Dependency timed out",
+            "description": "Provider failed or timed out. The outcome may be unknown; refresh the existing order instead of assuming no debit.",
             "headers": {
               "X-Gateway-Instance": {
                 "description": "Serving replica hostname",
@@ -3387,7 +3425,7 @@
           }
         },
         "requestBody": {
-          "required": true,
+          "required": false,
           "content": {
             "application/json": {
               "schema": {
@@ -3400,12 +3438,23 @@
                       "error",
                       "delay",
                       "timeout"
-                    ]
+                    ],
+                    "description": "Mock only; rejected in sber-test mode with SCENARIO_NOT_ALLOWED."
                   }
                 },
-                "required": [
-                  "scenario"
-                ]
+                "additionalProperties": false
+              },
+              "examples": {
+                "bank": {
+                  "summary": "Sber test: server chooses all financial parameters",
+                  "value": {}
+                },
+                "mock": {
+                  "summary": "Local mock only",
+                  "value": {
+                    "scenario": "success"
+                  }
+                }
               }
             }
           }
@@ -3414,7 +3463,8 @@
           {
             "session": []
           }
-        ]
+        ],
+        "description": "The server fixes amount, RUB currency, provider and return URL. Mock mode accepts scenario. Sber test mode accepts an empty object only. A 200 response may still be pending; a browser return never proves payment. Unknown outcomes must be reconciled before another attempt."
       }
     },
     "/api/v1/shop/orders/{id}/cancel": {
@@ -3434,7 +3484,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Operation completed",
+            "description": "Order snapshot, including refund status when applicable. Pending is not a confirmed refund.",
             "headers": {
               "X-Gateway-Instance": {
                 "description": "Serving replica hostname",
@@ -3630,7 +3680,8 @@
           {
             "session": []
           }
-        ]
+        ],
+        "description": "Full refund only before any ticket is redeemed. Pending or unknown refunds block redemption. Only verified success revokes tickets and releases seats. Repeated requests reconcile the saved attempt."
       }
     },
     "/api/v1/shop/tickets/{id}/redeem": {
@@ -4192,6 +4243,69 @@
           }
         ]
       }
+    },
+    "/api/v1/payments/sber/callback": {
+      "post": {
+        "operationId": "payments_sber_callback",
+        "summary": "Schedule authoritative reconciliation for a known Sber test attempt",
+        "description": "Selected card-only JSON callback is unsigned. It grants no identity or authority to pay/refund. A known mdOrder + orderNumber pair can only bring forward a throttled background status check. Unknown pairs receive the same neutral acknowledgement. Cookies, Authorization and Idempotency-Key are not forwarded. Duplicate, unknown, signature/checksum/URL/additionalParams fields and subscription callbacks are rejected. Max body 4096 bytes; no query parameters.",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SberCallback"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Neutral accepted response; no order data or financial confirmation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "accepted": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ]
+                    },
+                    "demo": {
+                      "type": "boolean"
+                    },
+                    "trace_id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "accepted"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid or unsupported callback.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BusinessError"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Business service unavailable; provider retries notification."
+          },
+          "504": {
+            "description": "Business service timed out; provider retries notification."
+          }
+        }
+      }
     }
   },
   "components": {
@@ -4460,6 +4574,16 @@
             "items": {
               "$ref": "#/components/schemas/Ticket"
             }
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "payment": {
+            "$ref": "#/components/schemas/Payment"
+          },
+          "refund": {
+            "$ref": "#/components/schemas/Refund"
           }
         },
         "required": []
@@ -4532,6 +4656,14 @@
             "items": {
               "$ref": "#/components/schemas/Order"
             }
+          },
+          "payment_mode": {
+            "type": "string",
+            "enum": [
+              "mock",
+              "sber-test"
+            ],
+            "description": "Mode for new checkout only. Existing orders always use their persisted provider and environment."
           }
         },
         "required": [
@@ -4659,6 +4791,14 @@
               }
             },
             "required": []
+          },
+          "payment_mode": {
+            "type": "string",
+            "enum": [
+              "mock",
+              "sber-test"
+            ],
+            "description": "Mode for new checkout only. Existing orders always use their persisted provider and environment."
           }
         },
         "required": [
@@ -4705,6 +4845,132 @@
           "demo",
           "trace_id"
         ]
+      },
+      "Payment": {
+        "type": "object",
+        "properties": {
+          "provider": {
+            "type": "string",
+            "enum": [
+              "mock",
+              "sber"
+            ]
+          },
+          "environment": {
+            "type": "string",
+            "enum": [
+              "local",
+              "test"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "NOT_STARTED",
+              "REGISTERING",
+              "PENDING",
+              "SUCCEEDED",
+              "DECLINED",
+              "CANCELLED",
+              "REFUNDED",
+              "UNKNOWN",
+              "MANUAL_REVIEW"
+            ]
+          },
+          "attempt_number": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "final": {
+            "type": "boolean",
+            "description": "Only a verified final outcome permits completion or another attempt. A declined bank form may remain active."
+          },
+          "form_url": {
+            "type": "string",
+            "format": "uri",
+            "description": "Owner-only validated HTTPS hosted page for a live reserved attempt. Never log or put this URL into telemetry."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Fixed operator reason code; no raw provider response."
+          }
+        },
+        "required": [
+          "provider",
+          "environment",
+          "status"
+        ]
+      },
+      "Refund": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "PENDING",
+              "UNKNOWN",
+              "MANUAL_REVIEW",
+              "DECLINED",
+              "REFUNDED",
+              "CANCELLED"
+            ]
+          },
+          "reason": {
+            "type": "string",
+            "description": "Fixed operator reason code."
+          },
+          "final": {
+            "type": "boolean",
+            "description": "Verified terminal outcome. REFUNDED confirms full refund; CANCELLED confirms cancellation without a debit."
+          },
+          "attempt_number": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "status"
+        ]
+      },
+      "SberCallback": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "mdOrder",
+          "orderNumber",
+          "operation",
+          "status"
+        ],
+        "properties": {
+          "mdOrder": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Lowercase nonzero bank UUID matching a persisted attempt."
+          },
+          "orderNumber": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Lowercase nonzero merchant attempt UUID matching that same persisted attempt."
+          },
+          "operation": {
+            "type": "string",
+            "enum": [
+              "created",
+              "approved",
+              "deposited",
+              "reversed",
+              "refunded",
+              "declinedByTimeout"
+            ]
+          },
+          "status": {
+            "type": "integer",
+            "enum": [
+              0,
+              1
+            ]
+          }
+        }
       }
     },
     "securitySchemes": {

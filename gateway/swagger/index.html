@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
   <title>НетДосуга API · Swagger UI</title>
   <link rel="stylesheet" href="/swagger/swagger-ui.css">
 </head>
@@ -12,7 +13,7 @@
     <p>Для защищённых операций сначала выполните POST /api/v1/auth/login через Try it out.
       Браузер сохранит HttpOnly cookie nd_session и отправит её при следующих запросах.
       POST /api/v1/auth/logout завершает сессию. Вручную вводить cookie в Authorize не требуется.</p>
-    <p>Локальная демонстрация: платежи и возвраты имитируются. <a href="/">Открыть кассу</a> · <a href="/openapi.yaml">Контракт OpenAPI (JSON)</a> · Swagger UI: <a href="/swagger/LICENSE">Apache-2.0</a>, <a href="/swagger/NOTICE">NOTICE</a></p>
+    <p>Оплата: автономная имитация или тестовый шлюз Сбера, согласно настройке заказа. Возврат браузера не подтверждает оплату: проверьте статус заказа. <a href="/">Открыть кассу</a> · <a href="/openapi.yaml">Контракт OpenAPI (JSON)</a> · Swagger UI: <a href="/swagger/LICENSE">Apache-2.0</a>, <a href="/swagger/NOTICE">NOTICE</a></p>
   </header>
   <div id="swagger-ui"></div>
   <script src="/swagger/swagger-ui-bundle.js"></script>

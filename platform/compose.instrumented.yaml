@@ -51,5 +51,19 @@ services:
   integration-mock:
     <<: *coverage
     image: netdosuga-at/integration-mock:instrumented
-    build: {context: ../integration-mock, <<: *instrumented}
+    build:
+      context: ../integration-mock
+      dockerfile_inline: |
+        FROM golang:1.25.3-alpine3.22 AS build
+        WORKDIR /src
+        COPY go.mod go.sum ./
+        RUN go mod download
+        COPY . .
+        RUN CGO_ENABLED=0 go build -cover -covermode=atomic -coverpkg=./... -trimpath -o /app .
+        FROM alpine:3.22.2
+        RUN addgroup -g 10001 app && adduser -D -H -u 10001 -G app app && mkdir /data && chown 10001:10001 /data
+        COPY --from=build /app /app
+        WORKDIR /data
+        USER 10001:10001
+        ENTRYPOINT ["/app"]
     environment: {GOCOVERDIR: /coverage/integration-mock}

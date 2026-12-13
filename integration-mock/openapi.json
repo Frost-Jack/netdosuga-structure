@@ -160,6 +160,9 @@
           "400": {
             "description": "Invalid synthetic request"
           },
+          "503": {
+            "description": "DELIVERY_STORE_UNAVAILABLE: durable storage failed; no success acknowledged"
+          },
           "200": {
             "description": "Synthetic success",
             "content": {
@@ -220,7 +223,7 @@
                 }
               }
             },
-            "description": "Last 1000 synthetic business deliveries"
+            "description": "Last 1000 distinct synthetic business deliveries in delivery order, restored after restart; event_id deduplication also retains older events"
           }
         }
       }

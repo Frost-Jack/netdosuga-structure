@@ -53,6 +53,9 @@ var refundIntentMigration string
 //go:embed migrations/006_legacy_paid_fixture.sql
 var legacyPaidMigration string
 
+//go:embed migrations/007_payment_lifecycle.sql
+var paymentLifecycleMigration string
+
 type orderServer struct {
 	api.UnimplementedOrderServiceServer
 	business    *business
@@ -185,6 +188,17 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	var paymentProvider paymentProvider
+	switch observe.Env("PAYMENT_MODE", "mock") {
+	case "mock":
+	case "sber-test":
+		paymentProvider, err = newSberProviderFromEnv()
+		if err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("PAYMENT_MODE must be mock or sber-test")
+	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	shutdown, err := observe.Tracing(ctx, "orders-service")
@@ -251,7 +265,10 @@ func run() error {
 	}
 	defer businessWriter.Close()
 	service.business = &business{db: pool, client: client, legacyBase: mockURL, base: strings.TrimRight(observe.Env("PAYMENT_BASE_URL", "http://payment-mock:8085"), "/"), writer: businessWriter}
+	service.business.provider = paymentProvider
 	go service.business.outbox(ctx)
+	go service.business.reservationExpiry(ctx)
+	go service.business.paymentRecovery(ctx)
 	rpc := grpc.NewServer(grpc.StatsHandler(otelgrpc.NewServerHandler()), grpc.UnaryInterceptor(grpcMetrics()))
 	api.RegisterOrderServiceServer(rpc, service)
 	grpc_health_v1.RegisterHealthServer(rpc, &healthServer{ready: ready})

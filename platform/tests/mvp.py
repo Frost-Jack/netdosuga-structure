@@ -118,7 +118,13 @@ try:
     check('orders_purchase_trace_contains_nested_auth_sql_payment_commit_outbox_and_no_secrets')
     REPORT['orders_payment_trace_id']=purchase_trace_id
     REPORT['payment_order_id']=oid;REPORT['trace_id']=trace['traceID'];REPORT['passed']=True
-except Exception as e:REPORT['failure']=str(e)
+except Exception as e:
+    frame=e.__traceback__;line=frame.tb_lineno
+    while frame:
+        if frame.tb_frame.f_code.co_filename==__file__:line=frame.tb_lineno
+        frame=frame.tb_next
+    REPORT={'passed':False,'failure':{'type':type(e).__name__,'file':Path(__file__).name,'line':line}}
 finally:
     Path('/results').mkdir(exist_ok=True);Path('/results/mvp.json').write_text(json.dumps(REPORT,indent=2))
-print(json.dumps(REPORT));raise SystemExit(0 if REPORT['passed'] else 1)
+if REPORT['passed']:print(json.dumps(REPORT))
+raise SystemExit(0 if REPORT['passed'] else 1)

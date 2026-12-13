@@ -176,7 +176,7 @@ class Scenario(unittest.TestCase):
         return self.shop("orders/" + order["id"] + "/" + action, "POST", {"scenario": scenario}, actor=actor, **kwargs)
 
     def control_cart(self, actor="c1", suffix=""):
-        self.actors(actor)
+        self.actors(actor, "v1", "v2")
         a = self.offer(suffix="a" + suffix)
         b = self.offer("v2", suffix="b" + suffix, price_cents=90000)
         self.cart_item(a, 2, actor)
@@ -201,8 +201,20 @@ class Scenario(unittest.TestCase):
 
     def snapshot(self, oid, offers):
         order = self.shop("orders/" + oid, actor="c1")["order"]
-        events = [event["event_id"] for event in self.events(oid)]
-        return order, self.stock(*offers), self.effects(oid), events
+        data = json.loads(self.sql(f"""
+            SELECT json_build_object(
+              'stock', (SELECT coalesce(json_agg(s), '[]'::json) FROM (
+                SELECT id,available FROM business_offers WHERE id IN ({','.join(map(quote, offers))})
+              ) s),
+              'effects', (SELECT coalesce(json_agg(e ORDER BY e.kind), '[]'::json) FROM (
+                SELECT kind,amount_cents,result FROM payment_mock.effects WHERE order_id={quote(oid)}
+              ) e),
+              'events', (SELECT coalesce(json_agg(event_id ORDER BY event_id), '[]'::json)
+                FROM business_outbox WHERE payload->>'order_id'={quote(oid)})
+            );
+        """))
+        stock = {row["id"]: row["available"] for row in data["stock"]}
+        return order, tuple(stock[offer] for offer in offers), data["effects"], data["events"]
 
     def effects(self, order_id):
         return self.rows(f"SELECT kind,amount_cents,result FROM payment_mock.effects WHERE order_id={quote(order_id)} ORDER BY kind")

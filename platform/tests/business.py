@@ -1,5 +1,5 @@
 """Business demo E2E; standard library, unique offers and preserved application history."""
-import json, os, time, uuid, urllib.request, urllib.error, http.cookiejar
+import base64, json, math, os, time, uuid, urllib.request, urllib.error, urllib.parse, http.cookiejar
 from pathlib import Path
 BASE=os.getenv('GATEWAY_URL','http://gateway:8080')+'/api/v1/shop'
 SESSIONS={}
@@ -17,6 +17,35 @@ def call(method,path,body=None,actor='customer-demo',key=None,expected=(200,201)
     return value
 
 def check(name): REPORT['checks'].append({'name':name,'passed':True})
+
+def check_payment_confirmation_panel():
+    token=base64.b64encode(('demo:'+os.environ['GRAFANA_ADMIN_PASSWORD']).encode()).decode()
+    headers={'Authorization':'Basic '+token}
+    deadline=time.monotonic()+90
+    while True:
+        try:
+            req=urllib.request.Request('http://grafana:3000/api/dashboards/uid/netdosuga-demo',headers=headers)
+            with urllib.request.urlopen(req,timeout=8) as response:
+                assert response.status==200
+                dashboard=json.load(response)
+            assert dashboard['meta']['provisioned'] is True
+            panel=next(panel for panel in dashboard['dashboard']['panels'] if panel['id']==16)
+            expression=panel['targets'][0]['expr']
+            assert 'histogram_quantile(' in expression and 'netdosuga_payment_confirmation_delay_seconds_bucket' in expression
+            req=urllib.request.Request('http://grafana:3000/api/datasources/proxy/uid/prometheus/api/v1/query?'+urllib.parse.urlencode({'query':expression}),headers=headers)
+            with urllib.request.urlopen(req,timeout=8) as response:
+                assert response.status==200
+                result=json.load(response)
+            assert result['status']=='success'
+            values=[float(row['value'][1]) for row in result['data']['result']]
+            finite=[value for value in values if math.isfinite(value) and value>0]
+            assert finite
+            REPORT['payment_confirmation_panel']={'panel_id':16,'expression':expression,'quantile_seconds':max(finite)}
+            check('payment_confirmation_delay_panel_after_real_payment')
+            return
+        except (AssertionError,OSError,ValueError,KeyError,StopIteration):
+            if time.monotonic()>=deadline:raise
+        time.sleep(1)
 def offer(vendor,capacity=2):
     app=call('POST','/applications',{'organization':'E2E '+uuid.uuid4().hex[:8],'title':'E2E offer','city':'Moscow','category':'test'},vendor)['application']
     call('POST',f"/applications/{app['id']}/approve",{},vendor,expected=(403,))
@@ -61,6 +90,7 @@ def run():
     paid=paid_response['order']
     repeated=call('POST',f'/orders/{oid}/pay',{'scenario':'success'})['order']
     assert paid['status']=='PAID' and len(paid['tickets'])==2 and [t['code'] for t in repeated['tickets']]==[t['code'] for t in paid['tickets']]
+    check_payment_confirmation_panel()
     call('POST',f'/orders/{oid}/cancel',{'scenario':'error'},expected=(502,))
     assert call('GET',f'/orders/{oid}')['order']['status']=='PAID'
     check('payment_error_retry_idempotency_and_refund_failure_atomicity')
@@ -93,7 +123,12 @@ def run():
 try:
     run();REPORT['passed']=True
 except Exception as e:
-    REPORT['passed']=False;REPORT['failure']=str(e)
+    frame=e.__traceback__;line=frame.tb_lineno
+    while frame:
+        if frame.tb_frame.f_code.co_filename==__file__:line=frame.tb_lineno
+        frame=frame.tb_next
+    REPORT={'passed':False,'failure':{'type':type(e).__name__,'file':Path(__file__).name,'line':line}}
 finally:
     Path('/results').mkdir(exist_ok=True);Path('/results/business.json').write_text(json.dumps(REPORT,indent=2))
-print(json.dumps(REPORT));raise SystemExit(0 if REPORT['passed'] else 1)
+if REPORT['passed']:print(json.dumps(REPORT))
+raise SystemExit(0 if REPORT['passed'] else 1)

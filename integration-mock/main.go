@@ -27,6 +27,9 @@ type mockServer struct {
 	mu                 sync.Mutex
 	deliveries         []delivery
 	businessDeliveries []delivery
+	businessSeen       map[string]bool
+	businessStore      *os.File
+	businessStoreErr   error
 	delay, timeOut     time.Duration
 }
 
@@ -162,6 +165,10 @@ func run() error {
 		return err
 	}
 	m := &mockServer{delay: delay, timeOut: timeout}
+	if err := m.openBusinessStore(env("BUSINESS_DELIVERY_STORE", "business-deliveries.jsonl")); err != nil {
+		return fmt.Errorf("open business delivery store: %w", err)
+	}
+	defer m.businessStore.Close()
 	s := &http.Server{Addr: env("HTTP_ADDR", ":8083"), Handler: m.handler(), ReadHeaderTimeout: 3 * time.Second}
 	errs := make(chan error, 1)
 	go func() { errs <- s.ListenAndServe() }()
@@ -198,15 +205,17 @@ func (m *mockServer) businessEmails(w http.ResponseWriter, r *http.Request) {
 	in.TraceID = trace.SpanContextFromContext(r.Context()).TraceID().String()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for _, d := range m.businessDeliveries {
-		if d.EventID == in.EventID {
-			respond(w, 200, map[string]any{"mock": true, "status": "DEMO_SENT"})
-			return
+	if m.businessSeen == nil {
+		m.businessSeen = make(map[string]bool)
+		for _, d := range m.businessDeliveries {
+			m.businessSeen[d.EventID] = true
 		}
 	}
-	m.businessDeliveries = append(m.businessDeliveries, in)
-	if len(m.businessDeliveries) > 1000 {
-		m.businessDeliveries = append([]delivery(nil), m.businessDeliveries[len(m.businessDeliveries)-1000:]...)
+	if !m.businessSeen[in.EventID] {
+		if err := m.saveBusinessDelivery(in); err != nil {
+			fail(w, r, 503, "DELIVERY_STORE_UNAVAILABLE")
+			return
+		}
 	}
 	respond(w, 200, map[string]any{"mock": true, "status": "DEMO_SENT"})
 }

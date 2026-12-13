@@ -12,9 +12,91 @@ from uuid import uuid4
 from acceptance_run import GO_MODULES, PLATFORM, ROOT, command, source_hash
 
 MODULES = GO_MODULES
-DB_TESTS = {"TestIdentityDatabase", "TestBusinessDatabase", "TestLegacyPaidUpgrade", "TestDurableMockEffects",
-            "TestBusinessDurableDelivery", "TestWritableReadinessRejectsAndDiscardsReadOnlySession",
-            "TestWritableRejectsAndRetiresReadOnlySession"}
+DB_TESTS = {
+    'TestSberRefundUnresolvedStatusDatabase/stale_created_and_processing_reach_manual_then_read_only_refund_confirmation',
+    'TestSberRefundUnresolvedStatusDatabase/nonfinal_declined_reaches_manual_then_read_only_refund_confirmation',
+    'TestSberRefundUnresolvedStatusDatabase/alternating_errors_and_stale_pending_reach_manual_then_read_only_refund_confirmation',
+
+    'TestPaymentOwnershipValidationDatabase/foreign_pay_checks_ownership_before_forbidden_fields',
+    'TestPaymentOwnershipValidationDatabase/foreign_cancel_checks_ownership_before_forbidden_fields',
+    'TestPaymentOwnershipValidationDatabase/owner_pay_still_rejects_forbidden_fields',
+    'TestPaymentOwnershipValidationDatabase/owner_cancel_still_rejects_forbidden_fields',
+
+    "TestShopRequestCloneDatabase/authenticated_actor_overrides_spoof_without_mutating_original_request",
+    'TestReservationExpiryBatchDatabase/twenty_locked_early_reserves_do_not_starve_twenty_first_independent_order',
+    'TestReservationExpiryBatchDatabase/cursor_crosses_timeboxed_poison_then_wraps_to_recovered_head_and_new_reserve',
+    'TestPaymentCombinedRecoveryDatabase/late_charge_after_expiry_rollback_refunds_once_and_preserves_resold_paid_seat',
+
+    'TestPaymentTerminalHistoryDatabase/cancel_preserves_latest_final_DECLINED_payment_record',
+    'TestPaymentTerminalHistoryDatabase/cancel_preserves_latest_final_CANCELLED_payment_record',
+    'TestSberCallbackScheduleDatabase/real_pending_registration_schedule_accelerates_once_without_HTTP',
+    'TestSberCallbackScheduleDatabase/backoff_preserves_schedule_and_provider_silence',
+    'TestSberCallbackScheduleDatabase/manual_preserves_schedule_and_provider_silence',
+    'TestSberCallbackScheduleDatabase/active_lease_preserves_schedule_and_provider_silence',
+    'TestSberCallbackScheduleDatabase/final_preserves_schedule_and_provider_silence',
+    'TestReservationExpiryOfferLockDatabase/locked_offer_does_not_block_independent_expired_reserve',
+    'TestOfferNumericDatabase/null_capacity_is_rejected_without_stock_change_and_integer_zero_remains_valid',
+
+    "TestSberAttemptHistoryDatabase/second_attempt_refund_preserves_first_reversed_attempt",
+    "TestMockRefundStatusRecoveryDatabase/manual_refund_status_recovers_read_only_with_terminal_payment_unchanged",
+    "TestPaymentHistoricalStatusDatabase/paid_status_survives_provider_change",
+    "TestPaymentHistoricalStatusDatabase/refunded_status_survives_provider_change",
+    "TestPaymentHistoricalStatusDatabase/cancelled_without_charge_status_survives_provider_change",
+    'TestBusinessDatabase',
+    'TestBusinessDatabase/N12a_lost_payment_response_compensates_after_expiry',
+    'TestBusinessDatabase/N13a_lost_refund_response_retains_redemption_fence',
+    'TestBusinessDatabase/N14a_expiry_during_provider_HTTP_releases_inventory_and_compensates',
+    'TestBusinessDatabase/N14b_cancellation_intent_blocks_payment',
+    'TestBusinessDurableDelivery',
+    'TestCancellationTombstoneLookupContract/after_payment',
+    'TestCancellationTombstoneLookupContract/without_payment',
+    'TestDurableMockEffects',
+    'TestIdentityDatabase',
+    'TestLegacyPaidUpgrade',
+    'TestLookupRecoversConfirmedRefundReadOnlyAfterLostResponses',
+    'TestLookupRejectsCorruptConfirmedRefund/amount',
+    'TestLookupRejectsCorruptConfirmedRefund/cancelled',
+    'TestLookupRejectsCorruptConfirmedRefund/invalid_refund_id',
+    'TestLookupRejectsCorruptConfirmedRefund/missing_refund_id',
+    'TestLookupRejectsCorruptConfirmedRefund/mock',
+    'TestLookupRejectsCorruptConfirmedRefund/order_id',
+    'TestLookupRejectsCorruptConfirmedRefund/payment_id',
+    'TestLookupRejectsCorruptConfirmedRefund/row_amount',
+    'TestLookupRejectsCorruptConfirmedRefund/status',
+    'TestLookupRejectsCorruptSavedPayment/missing_payment_id',
+    'TestLookupRejectsCorruptSavedPayment/null_field',
+    'TestLookupRejectsCorruptSavedPayment/order_id',
+    'TestLookupRejectsCorruptSavedPayment/row_amount',
+    'TestLookupRejectsCorruptSavedPayment/unexpected_refund_id',
+    'TestLookupRejectsCorruptSavedPayment/unknown_field',
+    'TestMockRefundStatusRecoveryDatabase/actual_refund_lost_eight_responses_restarts_and_recovers_without_POST',
+    'TestPaymentCallbackOrderDatabase/duplicate_and_reverse_order_callbacks_never_regress_or_duplicate_paid',
+    'TestPaymentDatabaseRegression/HTTP_payment_does_not_hold_order_lock',
+    'TestPaymentDatabaseRegression/SQL_poison_expiry_does_not_block_next_order',
+    'TestPaymentDatabaseRegression/poison_expiry_does_not_block_next_order',
+    'TestPaymentLeaseRecoveryDatabase/expired_lease_second_replica_recovers_and_ignores_late_register_response',
+    'TestPaymentLifecycleDatabase/bounded_unknown_refunds_enter_manual_review_and_only_read_status',
+    'TestPaymentLifecycleDatabase/callback_only_schedules_known_pair_without_provider_HTTP',
+    'TestPaymentLifecycleDatabase/checkout_binds_provider_and_mode_switch_preserves_old_mock',
+    'TestPaymentLifecycleDatabase/expired_pending_bank_operation_backs_off_and_still_catches_late_charge',
+    'TestPaymentLifecycleDatabase/late_charge_after_resale_refunds_without_touching_new_reservation',
+    'TestPaymentLifecycleDatabase/payment_confirmed_before_expiry_issues_once',
+    'TestPaymentLifecycleDatabase/terminal_refund_invalidates_inflight_payment_status_lease',
+    'TestPaymentLifecycleDatabase/two_replicas_one_registration_and_stable_attempt',
+    'TestPaymentLifecycleDatabase/uncertain_refund_reconciles_then_reuses_same_full_refund_number',
+    'TestPaymentMigrationDatabase/schema006_unfinished_intents_and_terminal_mock_orders_keep_identity',
+    'TestPaymentResultDatabaseRejectsContradictions/amount',
+    'TestPaymentResultDatabaseRejectsContradictions/bank_id',
+    'TestPaymentResultDatabaseRejectsContradictions/currency',
+    'TestPaymentResultDatabaseRejectsContradictions/foreign_form_url',
+    'TestPaymentResultDatabaseRejectsContradictions/merchant_number',
+    'TestPaymentResultDatabaseRejectsContradictions/nonfinal_success',
+    'TestPaymentResultDatabaseRejectsContradictions/unknown_state',
+    'TestSberPaymentDatabase/lost_register_response_status_and_full_refund_use_original_attempt',
+    'TestSberRefundRestartDatabase/lost_refund_response_reconstructed_service_confirms_by_status_without_POST',
+    'TestWritableReadinessRejectsAndDiscardsReadOnlySession',
+    'TestWritableRejectsAndRetiresReadOnlySession',
+}
 COVERAGE_LINE = re.compile(r"(?P<file>.+):[\d.]+,[\d.]+ (?P<statements>\d+) (?P<hits>\d+)")
 GENERATED = re.compile(r"^// Code generated .* DO NOT EDIT\.$", re.MULTILINE)
 
@@ -84,7 +166,17 @@ def main():
     try:
         for path in args.app_run:
             acceptance = json.loads((path / "acceptance.json").read_text(encoding="utf-8"))
-            if acceptance["source_sha256"] != report["source_sha256"] or acceptance.get("error"):
+            results = acceptance.get("cases")
+            complete = (isinstance(results, list) and bool(results)
+                        and all(isinstance(case, dict) and isinstance(case.get("id"), str) and case["id"]
+                                and case.get("status") == "PASS" for case in results))
+            if "selected" in acceptance:
+                selected = acceptance["selected"]
+                complete = (complete and isinstance(selected, list)
+                            and all(isinstance(name, str) for name in selected)
+                            and set(selected) == {case["id"] for case in results})
+            if (acceptance["source_sha256"] != report["source_sha256"] or acceptance.get("status") != "PASS"
+                    or acceptance.get("error") or acceptance.get("cleanup_error") or not complete):
                 raise ValueError(f"incompatible application coverage source: {path}")
         report["application_runs"] = [path.name for path in args.app_run]
         for kind in ("container", "network", "volume"):

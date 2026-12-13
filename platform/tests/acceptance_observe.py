@@ -98,6 +98,23 @@ def monitoring_ui(t):
     t.assertEqual(status, 200)
     target = dashboard["dashboard"]["panels"][0]["targets"][0]["expr"]
     until(lambda: query(t, target, grafana=True), 18)
+    financial_metrics = {
+        "netdosuga_payment_uncertain_operations": {"provider", "kind"},
+        "netdosuga_payment_oldest_uncertain_seconds": {"provider", "kind"},
+        "netdosuga_payment_manual_review_operations": {"provider", "kind"},
+        "netdosuga_payment_reconciliation_errors_total": {"provider", "kind"},
+        "netdosuga_payment_confirmation_delay_seconds_bucket": {"provider"},
+        "netdosuga_refund_pending_operations": {"provider"},
+    }
+    expressions = [target["expr"] for panel in dashboard["dashboard"]["panels"]
+                   for target in panel.get("targets", [])]
+    for metric, labels in financial_metrics.items():
+        expression, = [expression for expression in expressions if metric in expression]
+        if metric.endswith(("_operations", "_seconds")):
+            t.assertTrue(expression.startswith("max by"), "replicated database gauges must use max")
+        samples = until(lambda: query(t, expression, grafana=True), 18)
+        for sample in samples:
+            t.assertTrue(set(sample["metric"]) <= labels)
 
 
 def trace(t, trace_id, names, validate=None):
@@ -136,6 +153,39 @@ def linked(span, parent_id):
     return any(ref["spanID"] == parent_id for ref in span.get("references", []))
 
 
+def safe_trace_tree(actual):
+    """Export only bounded names, structural IDs and timing; never tags or logs."""
+    services = {"api-gateway", "orders-service", "identity-service", "payment-mock",
+                "notification-worker", "integration-mock", "mail-mock"}
+    operations = {"operation.orders.pay", "payment.authorize", "payment.reconcile", "transaction.commit",
+                  "outbox.enqueue", "outbox.publish", "business event consume", "session.lookup",
+                  "db.SELECT", "db.INSERT", "db.UPDATE", "db.DELETE", "db.BEGIN", "db.COMMIT",
+                  "POST /api/v1/shop/orders/{id}/pay", "GET /v1/session", "POST /v1/payments",
+                  "POST /mock/business-emails", "netdosuga.demo.v1.OrderService/Shop",
+                  "/netdosuga.demo.v1.OrderService/Shop", "validate", "deduplicate", "send", "commit",
+                  "operation.payment", "idempotency.lookup", "provider.simulate", "persist"}
+    def identifier(value, size):
+        return isinstance(value, str) and re.fullmatch("[0-9a-f]{" + str(size) + "}", value) is not None
+    trace_id = actual.get("traceID")
+    if not identifier(trace_id, 32):
+        raise ValueError("Invalid trace structure")
+    rows = []
+    for span in actual["spans"]:
+        service = actual["processes"][span["processID"]]["serviceName"]
+        operation = span.get("operationName")
+        if service not in services or operation not in operations:
+            continue
+        span_id, duration = span.get("spanID"), span.get("duration")
+        if not identifier(span_id, 16) or type(duration) is not int or duration < 0:
+            raise ValueError("Invalid span structure")
+        parents = [{"trace_id": ref["traceID"], "span_id": ref["spanID"]}
+                   for ref in span.get("references", [])
+                   if identifier(ref.get("traceID"), 32) and identifier(ref.get("spanID"), 16)]
+        rows.append({"service": service, "operation": operation, "span_id": span_id,
+                     "parents": parents, "duration_us": duration})
+    return {"trace_id": trace_id, "spans": rows}
+
+
 @case("O-01")
 def distributed_trace(t):
     from demo_trace import Demo
@@ -144,7 +194,7 @@ def distributed_trace(t):
     paid = t.order_change(order, "pay")
     event = t.mail(order["id"], "order.paid", paid["trace_id"])
     root_name = "operation.orders.pay"
-    names = {root_name, "payment.authorize", "transaction.commit", "outbox.enqueue",
+    names = {root_name, "payment.authorize", "payment.reconcile", "transaction.commit", "outbox.enqueue",
              "outbox.publish", "business event consume", "session.lookup", "db.SELECT"}
     # Jaeger receives spans from the Go exporters on independent batch schedules.
     evidence = {}
@@ -173,6 +223,15 @@ def distributed_trace(t):
                      and tags(span).get("http.response.status_code") == 200 for span in spans))
     t.assertTrue(any(tags(span).get("http.route") == "/v1/payments" and tags(span).get("http.request.method") == "POST"
                      for span in descendants))
+    evidence["trace_tree"] = safe_trace_tree(actual)
+    safe_spans = evidence["trace_tree"]["spans"]
+    t.assertTrue({"api-gateway", "orders-service", "identity-service", "payment-mock",
+                  "notification-worker", "mail-mock"} <= {span["service"] for span in safe_spans})
+    safe_operations = {span["operation"] for span in safe_spans}
+    t.assertTrue({"payment.reconcile", "operation.payment", "db.SELECT", "outbox.publish",
+                  "business event consume", "POST /api/v1/shop/orders/{id}/pay", "GET /v1/session",
+                  "POST /v1/payments", "POST /mock/business-emails"} <= safe_operations)
+    t.assertTrue(bool({"netdosuga.demo.v1.OrderService/Shop", "/netdosuga.demo.v1.OrderService/Shop"} & safe_operations))
     t.stack.observations[t.name] = evidence
 
 
@@ -223,16 +282,22 @@ def redaction(t):
         "email": email, "password": secret, "name": "Telemetry", "role": "customer"}, expected=201)
     password_trace = user["trace_id"]
     cookie = response_headers["Set-Cookie"].split(";", 1)[0].split("=", 1)[1]
-    paid = t.shop("orders/" + order["id"] + "/pay", "POST",
+    payment_url = "https://ecomtest.sberbank.ru/pp/pay_ru?orderId=" + secret
+    rejected = t.shop("orders/" + order["id"] + "/pay", "POST",
                   {"scenario": "success", "password": secret, "token": cookie, "email": email,
-                   "code": ticket["code"], "description": secret * 60}, actor="c1")
+                   "code": ticket["code"], "form_url": payment_url, "description": secret * 60},
+                  actor="c1", expected=400, code="INVALID_PAYMENT_REQUEST")
+    _, _, reserved = t.control_order(suffix="-redaction-success")
+    paid = t.order_change(reserved, "pay")
+    t.assertEqual(paid["order"]["status"], "PAID")
     redeemed = t.redeem(ticket)
     for trace_id, names in ((password_trace, {"password.hash"}),
-                            (paid["trace_id"], {"operation.orders.pay"}),
+                            (rejected["trace_id"], {"operation.orders.pay"}),
+                            (paid["trace_id"], {"operation.orders.pay", "payment.authorize"}),
                             (redeemed["trace_id"], {"operation.tickets.redeem"})):
         data = trace(t, trace_id, names)
         records = trace_logs(t, trace_id)
-        for token in (secret, email, cookie, ticket["code"], t.tokens["c1"]):
+        for token in (secret, email, cookie, ticket["code"], t.tokens["c1"], payment_url):
             t.assertFalse(token in json.dumps([data, records]), "sensitive value found in scoped telemetry")
         for span in data["spans"]:
             for key, value in tags(span).items():
@@ -241,5 +306,7 @@ def redaction(t):
     series = query(t, '{__name__=~"netdosuga_.*"}')
     t.assertTrue(series)
     for row in series:
-        t.assertTrue({"order_id", "trace_id", "email", "ticket_code"}.isdisjoint(row["metric"]))
-        t.assertFalse(any(value in json.dumps(row["metric"]) for value in (order["id"], email, paid["trace_id"])))
+        t.assertTrue({"order_id", "trace_id", "email", "ticket_code", "payment_id", "attempt_id",
+                      "provider_id", "merchant_number", "refund_id", "form_url", "session_token"}.isdisjoint(row["metric"]))
+        t.assertFalse(any(value in json.dumps(row["metric"]) for value in
+                          (order["id"], reserved["id"], email, paid["trace_id"], rejected["trace_id"], payment_url)))

@@ -9,7 +9,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 	"io"
@@ -76,11 +75,9 @@ func (s *server) handle(kind string) http.HandlerFunc {
 			if status >= 400 {
 				span.SetStatus(codes.Error, "mock operation failed")
 			}
-			req, _ := json.Marshal(in)
-			res, _ := json.Marshal(out)
-			span.SetAttributes(attribute.String("app.request", string(req)), attribute.String("app.response", string(res)))
+			req, res := paymentDiagnostic(span, kind, status, in.Amount)
 			sc := trace.SpanContextFromContext(ctx)
-			slog.InfoContext(ctx, "mock payment operation", "trace_id", sc.TraceID().String(), "span_id", sc.SpanID().String(), "operation", kind, "method", r.Method, "route", r.URL.Path, "status", status, "duration_ms", time.Since(start).Milliseconds(), "request", in, "response", out)
+			slog.InfoContext(ctx, "mock payment operation", "trace_id", sc.TraceID().String(), "span_id", sc.SpanID().String(), "operation", kind, "method", r.Method, "route", "/v1/"+kind+"s", "status", status, "duration_ms", time.Since(start).Milliseconds(), "request", req, "response", res)
 			businessOperations.WithLabelValues(kind, outcome(status)).Inc()
 			businessDuration.WithLabelValues(kind).Observe(time.Since(start).Seconds())
 		}()
@@ -230,6 +227,9 @@ func (s *server) lookup(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, span := otel.Tracer("payment-mock").Start(r.Context(), "idempotency.lookup")
 	defer span.End()
+	status := 503
+	var amount int64
+	defer func() { paymentDiagnostic(span, "lookup", status, amount) }()
 	tx, e := s.db.Begin(ctx)
 	if e != nil {
 		fail(w, 503, "DATABASE_UNAVAILABLE")
@@ -242,8 +242,9 @@ func (s *server) lookup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var raw []byte
-	e = tx.QueryRow(ctx, "SELECT result FROM payment_mock.effects WHERE kind='payment' AND order_id=$1", id).Scan(&raw)
+	e = tx.QueryRow(ctx, "SELECT amount_cents,result FROM payment_mock.effects WHERE kind='payment' AND order_id=$1", id).Scan(&amount, &raw)
 	if errors.Is(e, pgx.ErrNoRows) {
+		status = 404
 		fail(w, 404, "PAYMENT_NOT_FOUND")
 		return
 	}
@@ -251,9 +252,26 @@ func (s *server) lookup(w http.ResponseWriter, r *http.Request) {
 		fail(w, 503, "DATABASE_UNAVAILABLE")
 		return
 	}
-	var value result
-	json.Unmarshal(raw, &value)
-	span.SetAttributes(attribute.String("app.request", fmt.Sprintf(`{"order_id":%q}`, id)), attribute.String("app.response", string(raw)))
+	value, valid := savedResult(raw, "payment", id, amount)
+	if !valid {
+		fail(w, 503, "INVALID_PROVIDER_RESULT")
+		return
+	}
+	var refundRaw []byte
+	var refundAmount int64
+	e = tx.QueryRow(ctx, "SELECT amount_cents,result FROM payment_mock.effects WHERE kind='refund' AND order_id=$1", id).Scan(&refundAmount, &refundRaw)
+	if e == nil {
+		refund, valid := savedResult(refundRaw, "refund", id, amount)
+		if !valid || refundAmount != amount {
+			fail(w, 503, "INVALID_PROVIDER_RESULT")
+			return
+		}
+		value.RefundID = refund.RefundID
+	} else if !errors.Is(e, pgx.ErrNoRows) {
+		fail(w, 503, "DATABASE_UNAVAILABLE")
+		return
+	}
+	status = 200
 	respond(w, 200, value)
 }
 
@@ -280,6 +298,8 @@ func (s *server) cancel(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, span := otel.Tracer("payment-mock").Start(r.Context(), "operation.cancel")
 	defer span.End()
+	status := 503
+	defer func() { paymentDiagnostic(span, "cancel", status, in.Amount) }()
 	tx, e := s.db.Begin(ctx)
 	if e != nil {
 		fail(w, 503, "DATABASE_UNAVAILABLE")
@@ -296,11 +316,13 @@ func (s *server) cancel(w http.ResponseWriter, r *http.Request) {
 	e = tx.QueryRow(ctx, "SELECT amount_cents,result FROM payment_mock.effects WHERE kind='cancellation' AND order_id=$1", id).Scan(&amount, &raw)
 	if e == nil {
 		if amount != in.Amount {
+			status = 409
 			fail(w, 409, "IDEMPOTENCY_CONFLICT")
 			return
 		}
 		var out result
 		json.Unmarshal(raw, &out)
+		status = 200
 		respond(w, 200, out)
 		return
 	}
@@ -312,6 +334,7 @@ func (s *server) cancel(w http.ResponseWriter, r *http.Request) {
 	e = tx.QueryRow(ctx, "SELECT amount_cents FROM payment_mock.effects WHERE kind='payment' AND order_id=$1", id).Scan(&amount)
 	if e == nil {
 		if amount != in.Amount {
+			status = 409
 			fail(w, 409, "IDEMPOTENCY_CONFLICT")
 			return
 		}
@@ -344,7 +367,7 @@ func (s *server) cancel(w http.ResponseWriter, r *http.Request) {
 		fail(w, 503, "DATABASE_UNAVAILABLE")
 		return
 	}
-	span.SetAttributes(attribute.String("app.request", fmt.Sprintf(`{"order_id":%q,"amount_cents":%d}`, id, in.Amount)), attribute.String("app.response", string(raw)))
+	status = 200
 	respond(w, 200, out)
 }
 func outcome(status int) string {

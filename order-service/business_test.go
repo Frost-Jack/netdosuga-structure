@@ -7,12 +7,15 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/protobuf/proto"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestShopErrorMarksSpan(t *testing.T) {
@@ -61,16 +64,16 @@ func TestBusinessMalformedBody(t *testing.T) {
 func TestCommandsValidateBeforeOpeningTransactions(t *testing.T) {
 	b := &business{}
 	for _, tc := range []struct {
-		request api.ShopRequest
+		request *api.ShopRequest
 		want    problem
 	}{
-		{api.ShopRequest{Operation: "orders.pay", Id: strings.Repeat("9", 129)}, problem{400, "INVALID_ID"}},
-		{api.ShopRequest{Operation: "orders.pay", BodyJson: `{"scenario":"unsupported"}`}, problem{400, "INVALID_SCENARIO"}},
-		{api.ShopRequest{Operation: "orders.pay", BodyJson: `[]`}, problem{400, "INVALID_JSON"}},
-		{api.ShopRequest{Operation: "orders.pay"}, problem{403, "FORBIDDEN"}},
-		{api.ShopRequest{Operation: "orders.cancel"}, problem{403, "FORBIDDEN"}},
+		{&api.ShopRequest{Operation: "orders.pay", Id: strings.Repeat("9", 129)}, problem{400, "INVALID_ID"}},
+		{&api.ShopRequest{Operation: "orders.pay", BodyJson: `{"scenario":"unsupported"}`}, problem{400, "INVALID_SCENARIO"}},
+		{&api.ShopRequest{Operation: "orders.pay", BodyJson: `[]`}, problem{400, "INVALID_JSON"}},
+		{&api.ShopRequest{Operation: "orders.pay"}, problem{403, "FORBIDDEN"}},
+		{&api.ShopRequest{Operation: "orders.cancel"}, problem{403, "FORBIDDEN"}},
 	} {
-		if _, err := b.command(context.Background(), &tc.request, "vendor"); err != tc.want {
+		if _, err := b.command(context.Background(), tc.request, "vendor"); err != tc.want {
 			t.Errorf("%s: got %v, want %v", tc.request.Operation, err, tc.want)
 		}
 	}
@@ -97,5 +100,101 @@ func TestMockFailureScenarios(t *testing.T) {
 	}
 	if e := b.mock(context.Background(), "/mock/payments", "unknown"); e == nil {
 		t.Fatal("unknown scenario accepted")
+	}
+}
+
+func TestShopRequestCloneDatabase(t *testing.T) {
+	t.Run("authenticated_actor_overrides_spoof_without_mutating_original_request", func(t *testing.T) {
+		f := newLifecycleFixture(t)
+		order := f.checkout("customer-demo")
+		id := order["id"].(string)
+		identity := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			actor := "customer-two"
+			if r.Header.Get("Authorization") == "Bearer owner-fixture" {
+				actor = "customer-demo"
+			}
+			json.NewEncoder(w).Encode(map[string]any{"user": map[string]string{"id": actor, "role": "customer", "email": "buyer@example.com"}, "expires_at": time.Now().Add(time.Hour)})
+		}))
+		defer identity.Close()
+		service := &orderServer{business: f.b, identityURL: identity.URL, httpClient: identity.Client(), logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+		for _, attempt := range []struct {
+			token, claimedActor   string
+			expectedStatus        int32
+			expectedRegistrations int32
+		}{
+			{"foreign-fixture", "customer-demo", 403, 0},
+			{"owner-fixture", "customer-two", 200, 1},
+		} {
+			request := &api.ShopRequest{Actor: attempt.claimedActor, Operation: "orders.pay", Id: id, IdempotencyKey: "request-must-remain-unchanged", BodyJson: `{}`}
+			original := proto.Clone(request)
+			ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("authorization", "Bearer "+attempt.token))
+			reply, err := service.Shop(ctx, request)
+			if err != nil || reply.Status != attempt.expectedStatus || f.p.registrations.Load() != attempt.expectedRegistrations {
+				t.Fatal("Shop did not use the authenticated owner", reply.Status, f.p.registrations.Load(), err)
+			}
+			if !proto.Equal(request, original) {
+				t.Fatal("Shop mutated the original protobuf request")
+			}
+		}
+	})
+}
+
+func TestPaymentOwnershipValidationDatabase(t *testing.T) {
+	for _, attempt := range []struct {
+		name, operation, actor string
+		status                 int32
+		code                   string
+	}{
+		{"foreign_pay_checks_ownership_before_forbidden_fields", "orders.pay", "customer-two", 403, "FORBIDDEN"},
+		{"foreign_cancel_checks_ownership_before_forbidden_fields", "orders.cancel", "customer-two", 403, "FORBIDDEN"},
+		{"owner_pay_still_rejects_forbidden_fields", "orders.pay", "customer-demo", 400, "INVALID_PAYMENT_REQUEST"},
+		{"owner_cancel_still_rejects_forbidden_fields", "orders.cancel", "customer-demo", 400, "INVALID_PAYMENT_REQUEST"},
+	} {
+		t.Run(attempt.name, func(t *testing.T) {
+			f := newLifecycleFixture(t)
+			order := f.paid()
+			id := order["id"].(string)
+			identity := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				json.NewEncoder(w).Encode(map[string]any{"user": map[string]string{"id": attempt.actor, "role": "customer", "email": "buyer@example.com"}, "expires_at": time.Now().Add(time.Hour)})
+			}))
+			defer identity.Close()
+			service := &orderServer{business: f.b, identityURL: identity.URL, httpClient: identity.Client(), logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+			snapshot := func() string {
+				t.Helper()
+				var state string
+				if err := f.db.QueryRow(f.ctx, `SELECT jsonb_build_array(
+ (SELECT to_jsonb(o) FROM business_orders o WHERE id=$1),
+ (SELECT to_jsonb(o) FROM business_offers o WHERE id='offer-demo-1'),
+ (SELECT jsonb_agg(to_jsonb(t) ORDER BY code) FROM business_tickets t WHERE order_id=$1),
+ (SELECT jsonb_agg(to_jsonb(p) ORDER BY id) FROM business_payment_operations p WHERE order_id=$1),
+ (SELECT jsonb_agg(to_jsonb(e) ORDER BY event_id) FROM business_outbox e WHERE payload->>'order_id'=$1),
+ (SELECT to_jsonb(p) FROM business_payment_attempts p WHERE order_id=$1),
+ (SELECT to_jsonb(r) FROM business_refund_attempts r WHERE order_id=$1))::text`, id).Scan(&state); err != nil {
+					t.Fatal(err)
+				}
+				return state
+			}
+			before := snapshot()
+			registrations, statuses, refunds := f.p.registrations.Load(), f.p.statuses.Load(), f.p.refunds.Load()
+			request := &api.ShopRequest{Actor: "customer-demo", Operation: attempt.operation, Id: id, BodyJson: `{"offer_id":"offer-demo-1","quantity":1,"organization":"Fixture","title":"Fixture","city":"Fixture","category":"Fixture","description":"Fixture","price_cents":150000,"capacity":2}`}
+			original := proto.Clone(request)
+			ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("authorization", "Bearer ownership-fixture"))
+			reply, err := service.Shop(ctx, request)
+			if err != nil || reply.Status != attempt.status {
+				t.Fatal("wrong authorization/validation priority", reply.Status, attempt.status, err)
+			}
+			var result struct {
+				Code string `json:"code"`
+			}
+			if json.Unmarshal([]byte(reply.BodyJson), &result) != nil || result.Code != attempt.code {
+				t.Fatal("wrong authorization/validation error code", result.Code)
+			}
+			if snapshot() != before || f.p.registrations.Load() != registrations || f.p.statuses.Load() != statuses || f.p.refunds.Load() != refunds {
+				t.Fatal("rejected financial request changed persisted state or provider effects")
+			}
+			if !proto.Equal(request, original) {
+				t.Fatal("Shop mutated the original rejected request")
+			}
+		})
 	}
 }

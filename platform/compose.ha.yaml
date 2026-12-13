@@ -87,8 +87,10 @@ services:
     environment:
       <<: *app-env
       OTEL_SERVICE_NAME: mail-mock
+      BUSINESS_DELIVERY_STORE: /data/business-deliveries.jsonl
       MOCK_DELAY: 250ms
       MOCK_TIMEOUT: 1500ms
+    volumes: [integration-mock-data:/data]
     depends_on:
       jaeger: {condition: service_healthy}
     logging: {driver: json-file, options: {max-size: 10m, max-file: "3"}}
@@ -112,6 +114,12 @@ services:
       MOCK_HTTP_TIMEOUT: 1s
       IDENTITY_BASE_URL: http://identity-service:8084
       PAYMENT_BASE_URL: http://payment-mock:8085
+      PAYMENT_MODE: ${PAYMENT_MODE:-mock}
+      SBER_USERNAME: ${SBER_USERNAME:-}
+      SBER_PASSWORD: ${SBER_PASSWORD:-}
+      SBER_TERMINAL_ID: ${SBER_TERMINAL_ID:-}
+      SBER_RETURN_URL: ${SBER_RETURN_URL:-}
+      SBER_HTTP_TIMEOUT: ${SBER_HTTP_TIMEOUT:-10s}
     depends_on:
       postgres-router: {condition: service_healthy}
       kafka: {condition: service_healthy}
@@ -139,6 +147,12 @@ services:
       MOCK_HTTP_TIMEOUT: 1s
       IDENTITY_BASE_URL: http://identity-service:8084
       PAYMENT_BASE_URL: http://payment-mock:8085
+      PAYMENT_MODE: ${PAYMENT_MODE:-mock}
+      SBER_USERNAME: ${SBER_USERNAME:-}
+      SBER_PASSWORD: ${SBER_PASSWORD:-}
+      SBER_TERMINAL_ID: ${SBER_TERMINAL_ID:-}
+      SBER_RETURN_URL: ${SBER_RETURN_URL:-}
+      SBER_HTTP_TIMEOUT: ${SBER_HTTP_TIMEOUT:-10s}
     depends_on:
       postgres-router: {condition: service_healthy}
       kafka: {condition: service_healthy}
@@ -314,6 +328,7 @@ services:
       test: [CMD, wget, -q, -O, /dev/null, 'http://127.0.0.1:3000/api/health']
 
 volumes:
+  integration-mock-data:
   pg-a-data:
   pg-b-data:
   kafka-data:

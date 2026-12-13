@@ -2,6 +2,7 @@
 from contracts import validate
 import base64
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -12,6 +13,8 @@ import urllib.request
 
 REPORT = {'started_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'checks': {}, 'scenarios': {}}
 SERVICES = {'api-gateway', 'orders-service', 'notification-worker', 'mail-mock'}
+ACTIVE_STEP = None
+FAILURE_STEPS = {'grafana_provisioning'} | {'dashboard_panel_' + str(number) for number in range(1, 18)}
 
 def request(url, body=None, auth=False, raw=False):
     headers = {}
@@ -28,6 +31,8 @@ def request(url, body=None, auth=False, raw=False):
         return error.code, json.load(error)
 
 def eventually(name, check, timeout=60):
+    global ACTIVE_STEP
+    ACTIVE_STEP = name if name in FAILURE_STEPS else None
     deadline = time.monotonic() + timeout
     last = None
     while time.monotonic() < deadline:
@@ -35,6 +40,7 @@ def eventually(name, check, timeout=60):
             result = check()
             if result:
                 REPORT['checks'][name] = {'passed': True, 'evidence': result}
+                ACTIVE_STEP = None
                 return result
         except (AssertionError, OSError, ValueError, KeyError) as error:
             last = str(error)
@@ -144,6 +150,21 @@ def run():
             status, result = request('http://grafana:3000/api/datasources/proxy/uid/prometheus/api/v1/query?' + urllib.parse.urlencode({'query': expression}), auth=True)
             assert status == 200 and result['status'] == 'success', result
             series = result['data']['result']
+            if panel['id'] == 16:
+                # This suite creates legacy demo traffic only. The business suite
+                # verifies the finite positive quantile after its own real PAID fixture.
+                assert 'netdosuga_payment_confirmation_delay_seconds_bucket' in expression
+                status, buckets = request('http://grafana:3000/api/datasources/proxy/uid/prometheus/api/v1/query?' + urllib.parse.urlencode({'query': 'netdosuga_payment_confirmation_delay_seconds_bucket'}), auth=True)
+                assert status == 200 and buckets['status'] == 'success'
+                bucket_series = buckets['data']['result']
+                required = {0.1, 0.5, 1, 2, 5, 10, 30, 60, 300, 900, math.inf}
+                groups = {}
+                for row in bucket_series:
+                    group = tuple(sorted((key, value) for key, value in row['metric'].items() if key != 'le'))
+                    groups.setdefault(group, set()).add(float(row['metric']['le']))
+                assert groups and all(boundaries == required for boundaries in groups.values())
+                assert all(math.isfinite(float(row['value'][1])) and float(row['value'][1]) >= 0 for row in bucket_series)
+                return {'expression': expression, 'bucket_series': bucket_series, 'confirmation_check': 'business.py:payment_confirmation_delay_panel_after_real_payment'}
             assert series and any(r['value'][1] not in ('NaN','+Inf','-Inf') for r in series), series
             return {'expression':expression,'series':series}
         eventually('dashboard_panel_' + str(panel['id']),query_panel,90)
@@ -153,10 +174,18 @@ try:
     run()
     REPORT['passed'] = True
 except Exception as error:
-    REPORT['passed'] = False
-    REPORT['failure'] = str(error)
+    frame = error.__traceback__
+    line = frame.tb_lineno
+    while frame:
+        if frame.tb_frame.f_code.co_filename == __file__:
+            line = frame.tb_lineno
+        frame = frame.tb_next
+    REPORT = {'passed': False, 'failure': {'type': type(error).__name__, 'file': Path(__file__).name, 'line': line}}
+    if ACTIVE_STEP in FAILURE_STEPS:
+        REPORT['failure']['step'] = ACTIVE_STEP
 finally:
     Path('/results').mkdir(exist_ok=True)
     Path('/results/smoke.json').write_text(json.dumps(REPORT,indent=2))
-print(json.dumps({'passed':REPORT['passed'],'checks':len(REPORT['checks']),'report':'platform/test-results/smoke.json','failure':REPORT.get('failure')}))
+if REPORT['passed']:
+    print(json.dumps({'passed':REPORT['passed'],'checks':len(REPORT['checks']),'report':'platform/test-results/smoke.json','failure':REPORT.get('failure')}))
 raise SystemExit(0 if REPORT['passed'] else 1)

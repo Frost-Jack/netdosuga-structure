@@ -57,6 +57,21 @@ func TestBusinessDatabase(t *testing.T) {
 		providerMu.Lock()
 		defer providerMu.Unlock()
 		var m map[string]any
+		if r.Method == http.MethodGet {
+			id := strings.TrimPrefix(r.URL.Path, "/v1/payments/")
+			if !providerPaid[id] {
+				w.WriteHeader(404)
+				fmt.Fprint(w, `{"code":"PAYMENT_NOT_FOUND"}`)
+				return
+			}
+			var amount int64
+			if err := p.QueryRow(ctx, "SELECT total_cents FROM business_orders WHERE id=$1", id).Scan(&amount); err != nil {
+				t.Error(err)
+				return
+			}
+			json.NewEncoder(w).Encode(map[string]any{"mock": true, "status": "SUCCEEDED", "order_id": id, "amount_cents": amount, "payment_id": "mock-payment"})
+			return
+		}
 		json.NewDecoder(r.Body).Decode(&m)
 		if strings.HasSuffix(r.URL.Path, "/cancel") {
 			parts := strings.Split(r.URL.Path, "/")
@@ -109,14 +124,17 @@ func TestBusinessDatabase(t *testing.T) {
 	call := func(actor, op, id, key, body string) (map[string]any, error) {
 		return b.command(ctx, &api.ShopRequest{Actor: actor, Operation: op, Id: id, IdempotencyKey: key, BodyJson: body}, actorRole(actor))
 	}
-	must := func(actor, op, id, key, body string) map[string]any {
-		t.Helper()
-		r, e := call(actor, op, id, key, body)
-		if e != nil {
-			t.Fatalf("%s: %v", op, e)
+	makeMust := func(t *testing.T) func(string, string, string, string, string) map[string]any {
+		return func(actor, op, id, key, body string) map[string]any {
+			t.Helper()
+			r, e := call(actor, op, id, key, body)
+			if e != nil {
+				t.Fatalf("%s: %v", op, e)
+			}
+			return r
 		}
-		return r
 	}
+	must := makeMust(t)
 	application := must("vendor-demo", "applications.create", "", "", `{"organization":"Demo lab","title":"New offer","city":"Demo city","category":"Demo category"}`)["application"].(map[string]any)
 	approved := must("admin-demo", "applications.approve", application["id"].(string), "", `{}`)
 	offerID := approved["offer"].(map[string]any)["id"].(string)
@@ -258,32 +276,44 @@ func TestBusinessDatabase(t *testing.T) {
 		t.Fatal("expiry events", count, e)
 	}
 
-	// Provider success with a lost response survives outer rollback: expiry refunds before release.
-	must("customer-demo", "cart.add", "", "", `{"offer_id":"offer-demo-2","quantity":1}`)
-	uncertain := must("customer-demo", "orders.create", "", "uncertain-key", `{}`)["order"].(map[string]any)
-	uncertainID := uncertain["id"].(string)
-	providerMu.Lock()
-	loseResponse = true
-	providerMu.Unlock()
-	if _, e = call("customer-demo", "orders.pay", uncertainID, "", `{}`); e == nil {
-		t.Fatal("lost response accepted")
-	}
-	if _, e = p.Exec(ctx, "UPDATE business_orders SET expires_at=now()-interval '1 minute' WHERE id=$1", uncertainID); e != nil {
-		t.Fatal(e)
-	}
-	if e = b.expire(ctx); e != nil {
-		t.Fatal(e)
-	}
-	var refund string
-	if e = p.QueryRow(ctx, "SELECT status,refund_id FROM business_orders WHERE id=$1", uncertainID).Scan(&state, &refund); e != nil || state != "EXPIRED" || refund != "reconciled-refund" {
-		t.Fatal("lost response not reconciled", state, refund, e)
-	}
-	if !providerPaid[uncertainID] || providerRefunded[uncertainID] != refund {
-		t.Fatal("expired order was not refunded against the original authorization")
-	}
-	if e = p.QueryRow(ctx, "SELECT count(*) FROM business_tickets WHERE order_id=$1 AND status='VALID'", uncertainID).Scan(&count); e != nil || count != 0 {
-		t.Fatal("expired authorization issued tickets", count, e)
-	}
+	t.Run("N12a_lost_payment_response_compensates_after_expiry", func(t *testing.T) {
+		must := makeMust(t)
+		// Provider success with a lost response survives outer rollback: expiry refunds before release.
+		must("customer-demo", "cart.add", "", "", `{"offer_id":"offer-demo-2","quantity":1}`)
+		uncertain := must("customer-demo", "orders.create", "", "uncertain-key", `{}`)["order"].(map[string]any)
+		uncertainID := uncertain["id"].(string)
+		providerMu.Lock()
+		loseResponse = true
+		providerMu.Unlock()
+		if _, e = call("customer-demo", "orders.pay", uncertainID, "", `{}`); e == nil {
+			t.Fatal("lost response accepted")
+		}
+		if _, e = p.Exec(ctx, "UPDATE business_orders SET expires_at=now()-interval '1 minute' WHERE id=$1", uncertainID); e != nil {
+			t.Fatal(e)
+		}
+		if e = b.expire(ctx); e != nil {
+			t.Fatal(e)
+		}
+		for n := 0; n < 2; n++ {
+			if _, e = p.Exec(ctx, "UPDATE business_payment_operations SET next_check_at=now() WHERE order_id=$1 AND NOT final", uncertainID); e != nil {
+				t.Fatal(e)
+			}
+			if _, e = b.reconcilePaymentOnce(ctx); e != nil {
+				t.Fatal(e)
+			}
+		}
+		var refund string
+		if e = p.QueryRow(ctx, "SELECT status,refund_id FROM business_orders WHERE id=$1", uncertainID).Scan(&state, &refund); e != nil || state != "EXPIRED" || refund != "reconciled-refund" {
+			t.Fatal("lost response not reconciled", state, refund, e)
+		}
+		if !providerPaid[uncertainID] || providerRefunded[uncertainID] != refund {
+			t.Fatal("expired order was not refunded against the original authorization")
+		}
+		if e = p.QueryRow(ctx, "SELECT count(*) FROM business_tickets WHERE order_id=$1 AND status='VALID'", uncertainID).Scan(&count); e != nil || count != 0 {
+			t.Fatal("expired authorization issued tickets", count, e)
+		}
+	})
+
 	// An explicit DB rollback after successful authorize is likewise compensated on cancel.
 	must("customer-demo", "cart.add", "", "", `{"offer_id":"offer-demo-2","quantity":1}`)
 	rollbackOrder := must("customer-demo", "orders.create", "", "rollback-key", `{}`)["order"].(map[string]any)
@@ -302,35 +332,39 @@ func TestBusinessDatabase(t *testing.T) {
 		t.Fatal("rollback not compensated", cancelled)
 	}
 
-	// A refund that succeeds remotely but loses its response fences redemption until retry.
-	must("customer-demo", "cart.add", "", "", `{"offer_id":"offer-demo-2","quantity":1}`)
-	refundOrder := must("customer-demo", "orders.create", "", "refund-response-key", `{}`)["order"].(map[string]any)
-	refundOrderID := refundOrder["id"].(string)
-	refundPaid := must("customer-demo", "orders.pay", refundOrderID, "", `{}`)["order"].(map[string]any)
-	refundCode := refundPaid["tickets"].([]map[string]any)[0]["code"].(string)
-	providerMu.Lock()
-	loseResponse = true
-	providerMu.Unlock()
-	if _, e = call("customer-demo", "orders.cancel", refundOrderID, "", `{}`); e == nil {
-		t.Fatal("lost refund response accepted")
-	}
-	if _, e = call("vendor-demo", "tickets.redeem", refundCode, "", `{}`); e == nil {
-		t.Fatal("refunded ticket redeemed")
-	}
-	// A subsequent decline cannot erase an earlier uncertain refund intent.
-	if _, e = call("customer-demo", "orders.cancel", refundOrderID, "", `{"scenario":"error"}`); e == nil {
-		t.Fatal("refund decline accepted")
-	}
-	if _, e = call("vendor-demo", "tickets.redeem", refundCode, "", `{}`); e == nil {
-		t.Fatal("uncertain refund intent erased by later decline")
-	}
-	reconciled := must("customer-demo", "orders.cancel", refundOrderID, "", `{}`)["order"].(map[string]any)
-	if reconciled["status"] != "CANCELLED" || reconciled["refund_id"] != providerRefunded[refundOrderID] {
-		t.Fatal("provider refund was not reused after the lost response")
-	}
-	if ticket := reconciled["tickets"].([]map[string]any)[0]; ticket["status"] != "REVOKED" {
-		t.Fatal("reconciled refund left a live ticket")
-	}
+	t.Run("N13a_lost_refund_response_retains_redemption_fence", func(t *testing.T) {
+		must := makeMust(t)
+		// A refund that succeeds remotely but loses its response fences redemption until retry.
+		must("customer-demo", "cart.add", "", "", `{"offer_id":"offer-demo-2","quantity":1}`)
+		refundOrder := must("customer-demo", "orders.create", "", "refund-response-key", `{}`)["order"].(map[string]any)
+		refundOrderID := refundOrder["id"].(string)
+		refundPaid := must("customer-demo", "orders.pay", refundOrderID, "", `{}`)["order"].(map[string]any)
+		refundCode := refundPaid["tickets"].([]map[string]any)[0]["code"].(string)
+		providerMu.Lock()
+		loseResponse = true
+		providerMu.Unlock()
+		if _, e = call("customer-demo", "orders.cancel", refundOrderID, "", `{}`); e == nil {
+			t.Fatal("lost refund response accepted")
+		}
+		if _, e = call("vendor-demo", "tickets.redeem", refundCode, "", `{}`); e == nil {
+			t.Fatal("refunded ticket redeemed")
+		}
+		// A subsequent decline cannot erase an earlier uncertain refund intent.
+		if _, e = call("customer-demo", "orders.cancel", refundOrderID, "", `{"scenario":"error"}`); e == nil {
+			t.Fatal("refund decline accepted")
+		}
+		if _, e = call("vendor-demo", "tickets.redeem", refundCode, "", `{}`); e == nil {
+			t.Fatal("uncertain refund intent erased by later decline")
+		}
+		reconciled := must("customer-demo", "orders.cancel", refundOrderID, "", `{}`)["order"].(map[string]any)
+		if reconciled["status"] != "CANCELLED" || reconciled["refund_id"] != providerRefunded[refundOrderID] {
+			t.Fatal("provider refund was not reused after the lost response")
+		}
+		if ticket := reconciled["tickets"].([]map[string]any)[0]; ticket["status"] != "REVOKED" {
+			t.Fatal("reconciled refund left a live ticket")
+		}
+	})
+
 	// A database rollback after successful refund also preserves the redemption fence.
 	must("customer-demo", "cart.add", "", "", `{"offer_id":"offer-demo-2","quantity":1}`)
 	refundRollback := must("customer-demo", "orders.create", "", "refund-rollback-key", `{}`)["order"].(map[string]any)
@@ -351,19 +385,24 @@ func TestBusinessDatabase(t *testing.T) {
 	}
 	must("customer-demo", "orders.cancel", refundRollbackID, "", `{}`)
 
-	// Cancellation prepared while RESERVED fences a pay arriving between phases.
-	must("customer-demo", "cart.add", "", "", `{"offer_id":"offer-demo-2","quantity":1}`)
-	interphase := must("customer-demo", "orders.create", "", "interphase-key", `{}`)["order"].(map[string]any)
-	interphaseID := interphase["id"].(string)
-	if e = b.prepareCancel(ctx, &api.ShopRequest{Actor: "customer-demo", Id: interphaseID}, "customer"); e != nil {
-		t.Fatal(e)
-	}
-	if _, e = call("customer-demo", "orders.pay", interphaseID, "", `{}`); e == nil {
-		t.Fatal("payment bypassed cancellation intent")
-	}
-	must("customer-demo", "orders.cancel", interphaseID, "", `{}`)
+	t.Run("N14b_cancellation_intent_blocks_payment", func(t *testing.T) {
+		must := makeMust(t)
+		// Cancellation prepared while RESERVED fences a pay arriving between phases.
+		must("customer-demo", "cart.add", "", "", `{"offer_id":"offer-demo-2","quantity":1}`)
+		interphase := must("customer-demo", "orders.create", "", "interphase-key", `{}`)["order"].(map[string]any)
+		interphaseID := interphase["id"].(string)
+		if e = b.prepareCancel(ctx, &api.ShopRequest{Actor: "customer-demo", Id: interphaseID}, "customer"); e != nil {
+			t.Fatal(e)
+		}
+		if _, e = call("customer-demo", "orders.pay", interphaseID, "", `{}`); e == nil {
+			t.Fatal("payment bypassed cancellation intent")
+		}
+		must("customer-demo", "orders.cancel", interphaseID, "", `{}`)
 
-	t.Run("N14a payment owns the order row when expiry runs", func(t *testing.T) {
+	})
+
+	t.Run("N14a_expiry_during_provider_HTTP_releases_inventory_and_compensates", func(t *testing.T) {
+		must := makeMust(t)
 		must("customer-demo", "cart.add", "", "", `{"offer_id":"offer-demo-2","quantity":1}`)
 		racing := must("customer-demo", "orders.create", "", "pay-vs-expiry", `{}`)["order"].(map[string]any)
 		id := racing["id"].(string)
@@ -390,7 +429,7 @@ func TestBusinessDatabase(t *testing.T) {
 		}
 		waitCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 		defer cancel()
-		// Read the persisted deadline using PostgreSQL's clock while pay holds the row lock.
+		// Read the persisted deadline using PostgreSQL's clock while provider HTTP is blocked.
 		ticker := time.NewTicker(20 * time.Millisecond)
 		defer ticker.Stop()
 		for {
@@ -413,21 +452,24 @@ func TestBusinessDatabase(t *testing.T) {
 		unblock()
 		select {
 		case err := <-paid:
-			if err != nil {
-				t.Fatal(err)
+			if err != (problem{409, "RESERVATION_EXPIRED"}) {
+				t.Fatal("late payment did not report expiry", err)
 			}
 		case <-waitCtx.Done():
 			t.Fatal("payment did not complete")
 		}
+		if _, err := b.reconcilePaymentOnce(ctx); err != nil {
+			t.Fatal(err)
+		}
 		after := must("customer-demo", "orders.get", id, "", `{}`)["order"].(map[string]any)
-		if tickets := after["tickets"].([]map[string]any); after["status"] != "PAID" || len(tickets) != 1 || tickets[0]["status"] != "VALID" {
-			t.Fatal("winning payment did not preserve the reserve and create a valid ticket")
+		if tickets := after["tickets"].([]map[string]any); after["status"] != "EXPIRED" || len(tickets) != 0 {
+			t.Fatal("late payment issued a ticket after expiry")
 		}
-		if err := p.QueryRow(ctx, "SELECT available FROM business_offers WHERE id='offer-demo-2'").Scan(&available); err != nil || available != 49 {
-			t.Fatal("expiry released paid inventory", available, err)
+		if err := p.QueryRow(ctx, "SELECT available FROM business_offers WHERE id='offer-demo-2'").Scan(&available); err != nil || available != 50 {
+			t.Fatal("expiry inventory", available, err)
 		}
-		if !providerPaid[id] || providerRefunded[id] != "" {
-			t.Fatal("winning payment should have one authorization without a refund")
+		if !providerPaid[id] || providerRefunded[id] == "" {
+			t.Fatal("late payment was not compensated")
 		}
 	})
 }

@@ -46,6 +46,10 @@ func safePayload(value any) string {
 					switch value := value.(type) {
 					case int, int64:
 						out[key] = value
+					case json.Number:
+						if integer, err := value.Int64(); err == nil {
+							out[key] = integer
+						}
 					case float64:
 						if !math.IsNaN(value) && !math.IsInf(value, 0) && value == math.Trunc(value) {
 							out[key] = value

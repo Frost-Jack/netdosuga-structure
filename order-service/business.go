@@ -16,6 +16,7 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/protobuf/proto"
 	"io"
 	"log/slog"
 	"net/http"
@@ -30,6 +31,7 @@ type business struct {
 	base       string
 	legacyBase string
 	writer     *kafka.Writer
+	provider   paymentProvider
 }
 type problem struct {
 	status int
@@ -60,11 +62,13 @@ func (s *orderServer) Shop(ctx context.Context, r *api.ShopRequest) (*api.ShopRe
 	requestPayload := observe.Payload(ctx, "request", diagnosticRequest(r))
 	role := "public"
 	var err error
-	clone := *r
-	clone.Actor = ""
-	r = &clone
-	if r.Operation != "catalog.list" {
-		r.Actor, role, err = s.resolveActor(ctx, r)
+	r = proto.Clone(r).(*api.ShopRequest)
+	r.Actor = ""
+	if r.Operation != "catalog.list" && r.Operation != "payments.sber_callback" {
+		var identity authenticatedIdentity
+		identity, err = s.resolveIdentity(ctx, r)
+		r.Actor, role = identity.ID, identity.Role
+		ctx = context.WithValue(ctx, customerEmailKey{}, identity.Email)
 	}
 	if err != nil {
 	} else if s.business == nil {
@@ -151,11 +155,11 @@ func text(m map[string]json.RawMessage, key string) string {
 	return strings.TrimSpace(s)
 }
 func number(m map[string]json.RawMessage, key string) int64 {
-	var v int64
-	if json.Unmarshal(m[key], &v) != nil {
+	var v *int64
+	if json.Unmarshal(m[key], &v) != nil || v == nil {
 		return -1
 	}
-	return v
+	return *v
 }
 func valid(s string) bool { return s != "" && len(s) <= 300 }
 func (b *business) command(ctx context.Context, r *api.ShopRequest, role string) (map[string]any, error) {
@@ -171,22 +175,16 @@ func (b *business) command(ctx context.Context, r *api.ShopRequest, role string)
 	if len(r.Id) > 128 {
 		return nil, bad("INVALID_ID")
 	}
-	if r.Operation == "orders.pay" || r.Operation == "orders.cancel" {
-		switch text(m, "scenario") {
-		case "", "success", "error", "delay", "timeout":
-		default:
-			return nil, bad("INVALID_SCENARIO")
+	if op == "orders.get" || op == "orders.pay" || op == "orders.cancel" {
+		if op != "orders.get" {
+			if e = validatePaymentScenario(m); e != nil {
+				return nil, e
+			}
 		}
+		return b.paymentCommand(ctx, r, role, m)
 	}
-	if r.Operation == "orders.cancel" {
-		if e = b.prepareCancel(ctx, r, role); e != nil {
-			return nil, e
-		}
-	}
-	if r.Operation == "orders.pay" {
-		if e = b.preparePayment(ctx, r, role); e != nil {
-			return nil, e
-		}
+	if op == "payments.sber_callback" {
+		return b.sberCallback(ctx, r.BodyJson)
 	}
 	tx, e := b.db.Begin(ctx)
 	if e != nil {
@@ -331,6 +329,7 @@ func (b *business) command(ctx context.Context, r *api.ShopRequest, role string)
 			total += i["total_cents"].(int64)
 		}
 		result["cart"] = map[string]any{"items": items, "total_cents": total}
+		result["payment_mode"] = b.paymentMode()
 	case "orders.create":
 		if role != "customer" {
 			return nil, forbidden()
@@ -363,7 +362,7 @@ func (b *business) command(ctx context.Context, r *api.ShopRequest, role string)
 				commission += v / 10
 			}
 			r.Id = uuid.NewString()
-			if _, e = tx.Exec(ctx, "INSERT INTO business_orders(id,customer_id,status,total_cents,commission_cents,idempotency_key) VALUES($1,$2,'RESERVED',$3,$4,$5)", r.Id, actor, total, commission, r.IdempotencyKey); e != nil {
+			if _, e = tx.Exec(ctx, "INSERT INTO business_orders(id,customer_id,status,total_cents,commission_cents,idempotency_key,payment_provider,payment_environment,payment_account_key) VALUES($1,$2,'RESERVED',$3,$4,$5,$6,$7,$8)", r.Id, actor, total, commission, r.IdempotencyKey, b.activePaymentIdentity().Provider, b.activePaymentIdentity().Environment, b.activePaymentIdentity().AccountKey); e != nil {
 				return nil, e
 			}
 			for _, i := range items {
@@ -386,148 +385,25 @@ func (b *business) command(ctx context.Context, r *api.ShopRequest, role string)
 		if e != nil {
 			return nil, e
 		}
+		if e = b.decorateOrder(ctx, tx, o, actor); e != nil {
+			return nil, e
+		}
 		result["order"] = o
 	case "orders.list":
 		if role != "customer" && role != "admin" {
 			return nil, forbidden()
 		}
-		rows, e := records(ctx, tx, "SELECT * FROM business_orders WHERE customer_id=$1 OR $2 ORDER BY created_at DESC LIMIT 200", actor, role == "admin")
+		rows, e := records(ctx, tx, "SELECT *,expires_at>clock_timestamp() AS reserve_active FROM business_orders WHERE customer_id=$1 OR $2 ORDER BY created_at DESC LIMIT 200", actor, role == "admin")
 		if e != nil {
 			return nil, e
+		}
+		for _, order := range rows {
+			if e = b.decorateOrder(ctx, tx, order, actor); e != nil {
+				return nil, e
+			}
 		}
 		result["orders"] = rows
-	case "orders.get", "orders.pay", "orders.cancel":
-		if role != "customer" && role != "admin" {
-			return nil, forbidden()
-		}
-		o, e := one(ctx, tx, "SELECT * FROM business_orders WHERE id=$1 FOR UPDATE", r.Id)
-		if e != nil {
-			return nil, e
-		}
-		if o["customer_id"] != actor && role != "admin" {
-			return nil, forbidden()
-		}
-		if op != "orders.get" && role != "customer" {
-			return nil, forbidden()
-		}
-		state := o["status"].(string)
-		if state == "RESERVED" && !o["expires_at"].(time.Time).After(time.Now()) {
-			if e = b.releaseExpired(ctx, tx, r.Id); e != nil {
-				return nil, e
-			}
-			state = "EXPIRED"
-			if op != "orders.get" {
-				if e = tx.Commit(ctx); e != nil {
-					return nil, e
-				}
-				return nil, problem{409, "RESERVATION_EXPIRED"}
-			}
-		}
-		if op == "orders.pay" {
-			if state != "PAID" && state != "RESERVED" {
-				return nil, problem{409, "INVALID_STATE"}
-			}
-			pending, e := records(ctx, tx, "SELECT order_id FROM business_refund_attempts WHERE order_id=$1", r.Id)
-			if e != nil {
-				return nil, e
-			}
-			if len(pending) > 0 {
-				return nil, problem{409, "CANCELLATION_PENDING"}
-			}
-		}
-		if op == "orders.pay" && state != "PAID" {
-			paymentID, payErr := b.payment(ctx, "payments", r.Id, o["total_cents"].(int64), text(m, "scenario"))
-			if payErr != nil {
-				e = payErr
-				return nil, e
-			}
-			if _, e = tx.Exec(ctx, "UPDATE business_orders SET status='PAID',payment_id=$2 WHERE id=$1", r.Id, paymentID); e != nil {
-				return nil, e
-			}
-			items, e := records(ctx, tx, "SELECT * FROM business_items WHERE order_id=$1 ORDER BY offer_id", r.Id)
-			if e != nil {
-				return nil, e
-			}
-			for _, i := range items {
-				for n := int32(0); n < i["quantity"].(int32); n++ {
-					if _, e = tx.Exec(ctx, "INSERT INTO business_tickets(code,order_id,offer_id,vendor_id) VALUES($1,$2,$3,$4)", uuid.NewString(), r.Id, i["offer_id"], i["vendor_id"]); e != nil {
-						return nil, e
-					}
-				}
-			}
-			if e = b.event(ctx, tx, "order.paid", r.Id); e != nil {
-				return nil, e
-			}
-		}
-		if op == "orders.cancel" && state != "CANCELLED" {
-			if state != "RESERVED" && state != "PAID" {
-				return nil, problem{409, "INVALID_STATE"}
-			}
-			used, e := records(ctx, tx, "SELECT code FROM business_tickets WHERE order_id=$1 AND status='REDEEMED'", r.Id)
-			if e != nil {
-				return nil, e
-			}
-			if len(used) > 0 {
-				return nil, problem{409, "TICKET_ALREADY_REDEEMED"}
-			}
-			if state == "RESERVED" {
-				if e = b.cancelUncertain(ctx, tx, r.Id); e != nil {
-					return nil, e
-				}
-			}
-			if state == "PAID" {
-				var refundID string
-				var refundErr error
-				if legacy, _ := o["legacy_fixture_payment"].(bool); legacy && o["payment_id"] == nil {
-					refundID, refundErr = b.legacyRefund(ctx, r.Id, text(m, "scenario"))
-				} else {
-					refundID, refundErr = b.payment(ctx, "refunds", r.Id, o["total_cents"].(int64), text(m, "scenario"))
-				}
-				if refundErr != nil {
-					var decline problem
-					if errors.As(refundErr, &decline) && decline.code == "MOCK_DECLINED" {
-						// Only a first definite decline can restore ticket usability. A previous
-						// uncertain request may still arrive late, so later declines retain the fence.
-						pending, lookupErr := records(ctx, tx, "SELECT attempt_count FROM business_refund_attempts WHERE order_id=$1", r.Id)
-						if lookupErr != nil {
-							return nil, lookupErr
-						}
-						if len(pending) == 1 && pending[0]["attempt_count"].(int64) == 1 {
-							if _, clearErr := tx.Exec(ctx, "DELETE FROM business_refund_attempts WHERE order_id=$1", r.Id); clearErr != nil {
-								return nil, clearErr
-							}
-							if commitErr := tx.Commit(ctx); commitErr != nil {
-								return nil, commitErr
-							}
-						}
-					}
-					return nil, refundErr
-				}
-				if _, e = tx.Exec(ctx, "UPDATE business_orders SET refund_id=$2 WHERE id=$1", r.Id, refundID); e != nil {
-					return nil, e
-				}
-			}
-			if _, e = tx.Exec(ctx, "UPDATE business_orders SET status='CANCELLED' WHERE id=$1", r.Id); e != nil {
-				return nil, e
-			}
-			if _, e = tx.Exec(ctx, "UPDATE business_tickets SET status='REVOKED' WHERE order_id=$1", r.Id); e != nil {
-				return nil, e
-			}
-			if _, e = records(ctx, tx, "SELECT o.id FROM business_offers o JOIN business_items i ON i.offer_id=o.id WHERE i.order_id=$1 ORDER BY o.id FOR UPDATE OF o", r.Id); e != nil {
-				return nil, e
-			}
-			if _, e = tx.Exec(ctx, "UPDATE business_offers o SET available=o.available+i.quantity FROM business_items i WHERE i.order_id=$1 AND i.offer_id=o.id", r.Id); e != nil {
-				return nil, e
-			}
-			if e = b.event(ctx, tx, "order.cancelled", r.Id); e != nil {
-				return nil, e
-			}
-		}
-		o, e = loadOrder(ctx, tx, r.Id)
-		if e != nil {
-			return nil, e
-		}
-		result["order"] = o
+		result["payment_mode"] = b.paymentMode()
 	case "tickets.redeem":
 		if role != "vendor" {
 			return nil, forbidden()
@@ -594,7 +470,7 @@ func (b *business) command(ctx context.Context, r *api.ShopRequest, role string)
 	return result, nil
 }
 func loadOrder(ctx context.Context, tx pgx.Tx, id string) (map[string]any, error) {
-	o, e := one(ctx, tx, "SELECT * FROM business_orders WHERE id=$1", id)
+	o, e := one(ctx, tx, "SELECT *,expires_at>clock_timestamp() AS reserve_active FROM business_orders WHERE id=$1", id)
 	if e != nil {
 		return nil, e
 	}
@@ -645,9 +521,6 @@ func (b *business) event(ctx context.Context, tx pgx.Tx, kind, id string) error 
 }
 func (b *business) outbox(ctx context.Context) {
 	for ctx.Err() == nil {
-		if e := b.expire(ctx); e != nil {
-			slog.Error("reservation expiry retry")
-		}
 		if e := b.flush(ctx); e != nil {
 			slog.Error("business outbox retry")
 		}
@@ -722,7 +595,7 @@ func migrate(ctx context.Context, pool *pgxpool.Pool) error {
 	if _, e = tx.Exec(ctx, "CREATE TABLE IF NOT EXISTS schema_migrations(version int PRIMARY KEY,applied_at timestamptz NOT NULL DEFAULT now())"); e != nil {
 		return e
 	}
-	for i, sql := range []string{migration, businessMigration, expiryMigration, paymentIntentMigration, refundIntentMigration, legacyPaidMigration} {
+	for i, sql := range []string{migration, businessMigration, expiryMigration, paymentIntentMigration, refundIntentMigration, legacyPaidMigration, paymentLifecycleMigration} {
 		var exists bool
 		if e = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=$1)", i+1).Scan(&exists); e != nil {
 			return e

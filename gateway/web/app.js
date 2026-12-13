@@ -1,5 +1,7 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
+const paymentReturn = new URLSearchParams(location.search).get("payment_return") === "1";
+if (paymentReturn) history.replaceState(null, "", "/");
 let view = "catalog",
   busy = false,
   user = null,
@@ -62,15 +64,15 @@ function userError(data, status, path) {
     RESERVATION_EXPIRED:
       "Время резерва истекло. Добавьте билеты в корзину и оформите новый заказ.",
     CANCELLATION_PENDING:
-      "Результат отмены не подтверждён. Повторите «Отменить / вернуть», чтобы завершить проверку; билет временно недоступен.",
+      "Результат отмены не подтверждён. Обновите статус заказа; билет временно недоступен.",
     REFUND_PENDING:
-      "Результат возврата не подтверждён. Повторите «Отменить / вернуть», чтобы завершить проверку; билет временно недоступен.",
+      "Результат возврата не подтверждён. Обновите статус заказа; билет временно недоступен.",
     PAYMENT_PENDING:
       "Результат оплаты ещё уточняется. Обновите заказ через минуту.",
     RECONCILIATION_TIMEOUT:
-      "Не удалось уточнить результат отмены или возврата. Повторите «Отменить / вернуть», чтобы завершить проверку; билет временно недоступен.",
+      "Не удалось уточнить результат отмены или возврата. Обновите статус заказа позже; билет временно недоступен.",
     RECONCILIATION_FAILED:
-      "Результат отмены или возврата не подтверждён. Повторите «Отменить / вернуть», чтобы завершить проверку; билет временно недоступен.",
+      "Результат отмены или возврата не подтверждён. Обновите статус заказа позже; билет временно недоступен.",
     MOCK_TIMEOUT:
       "Тестовая оплата не ответила вовремя. Обновите заказ перед повторной попыткой; деньги не списываются.",
     MOCK_FAILED:
@@ -80,7 +82,11 @@ function userError(data, status, path) {
     MOCK_PROVIDER_ERROR:
       "Тестовый платёж отклонён. Выберите сценарий «Успех» и повторите оплату.",
     PAYMENT_FAILED:
-      "Тестовая оплата не прошла. Повторите попытку; деньги не списываются.",
+      "Оплата не прошла. Обновите статус заказа перед повторной попыткой.",
+    PAYMENT_CONFIGURATION_ERROR: "Оплата временно недоступна. Обратитесь к владельцу стенда.",
+    PAYMENT_PROVIDER_ERROR: "Платёжная служба временно недоступна. Обновите статус заказа позже.",
+    SCENARIO_NOT_ALLOWED: "Обновите страницу: для банковской оплаты тестовый сценарий не выбирается.",
+    MANUAL_REVIEW: "Результат операции требует проверки оператором. Обновите статус заказа позже.",
     TICKET_ALREADY_REDEEMED:
       "Билет уже использован. Повторное погашение и возврат недоступны.",
     INVALID_TICKET_STATE:
@@ -127,7 +133,7 @@ async function api(path, method = "GET", body, key) {
   if (!path.startsWith("auth/") && (method !== "GET" || !mutationTrace)) {
     if (method !== "GET") mutationTrace = true;
     $("json").textContent = JSON.stringify(
-      { method, path, response: data },
+      { method, path: path.startsWith("tickets/") ? "tickets/{code}/redeem" : path, response: diagnosticData(data) },
       null,
       2,
     );
@@ -156,6 +162,13 @@ async function api(path, method = "GET", body, key) {
     $("result").className = "success";
   }
   return data;
+}
+function diagnosticData(value) {
+  const allowed = new Set(["order", "orders", "offers", "cart", "items", "sales", "tickets", "payment", "refund", "status", "provider", "environment", "attempt_number", "final", "quantity", "amount_cents", "price_cents", "total_cents", "gross_cents", "net_cents", "commission_cents", "capacity", "available", "count", "trace_id", "demo"]);
+  if (Array.isArray(value)) return value.map(diagnosticData);
+  if (value && typeof value === "object")
+    return Object.fromEntries(Object.entries(value).filter(([key]) => allowed.has(key)).map(([key, child]) => [key, diagnosticData(child)]));
+  return value;
 }
 const idpath = (id) => encodeURIComponent(id);
 function row(title, detail) {
@@ -186,16 +199,13 @@ function orderDetails(parent, order) {
     );
   for (const ticket of order.tickets || []) {
     const box = node("div", undefined, "ticket");
-    box.append(
-      node("div", "Билет · " + statusText(ticket.status)),
-      node("code", ticket.code),
-    );
-    box.append(
-      button("Скопировать код", async () => {
-        await navigator.clipboard.writeText(ticket.code);
-        $("result").textContent = "Код билета скопирован";
-      }),
-    );
+    box.append(node("div", "Билет · " + (refundPending(order) ? "Использование приостановлено" : statusText(ticket.status))));
+    if (order.status === "PAID" && ticket.status === "VALID" && !refundPending(order)) {
+      box.append(node("code", ticket.code), button("Скопировать код", async () => {
+          await navigator.clipboard.writeText(ticket.code);
+          $("result").textContent = "Код билета скопирован";
+        }));
+    }
     parent.append(box);
   }
   if (!(order.tickets || []).length)
@@ -233,6 +243,75 @@ async function payOrder(id, scenario) {
     throw error;
   }
   await load(paid.order);
+}
+function bankLink(value) {
+  if (typeof value !== "string" || value.length > 2048 || !value.startsWith("https://ecomtest.sberbank.ru/pp/pay_ru?") || /[\u0000-\u0020\u007f]/.test(value)) return false;
+  try {
+    const url = new URL(value), entries = [...url.searchParams];
+    return url.pathname === "/pp/pay_ru" && !url.hash && entries.length === 1 && entries[0][0] === "orderId" && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(entries[0][1]) && entries[0][1] !== "00000000-0000-0000-0000-000000000000";
+  } catch {
+    return false;
+  }
+}
+function refundPending(order) {
+  return ["PENDING", "UNKNOWN", "MANUAL_REVIEW"].includes(order.refund?.status);
+}
+function orderPayment(r, order) {
+  const payment = order.payment || {};
+  const bank = payment.provider === "sber" && payment.environment === "test";
+  const active = order.status === "RESERVED";
+  if (bank) {
+    const messages = {
+      NOT_STARTED: "Оплата на странице Сбера в тестовом контуре.",
+      REGISTERING: "Создаём платёж. Обновите статус через минуту.",
+      PENDING: active ? "Ожидаем подтверждение оплаты. После оплаты на странице Сбера обновите статус заказа." : "Результат платежа уточняется. Заказ закрыт, билеты не выпускаются.",
+      SUCCEEDED: "Оплата подтверждена.",
+      DECLINED: active && payment.final !== true && payment.form_url ? "Платёж отклонён. Если ссылка ещё доступна, можно продолжить оплату на странице Сбера." : "Платёж отклонён.",
+      CANCELLED: "Платёж отменён.",
+      REFUNDED: "Платёж возвращён.",
+      UNKNOWN: "Результат платежа уточняется. Новая оплата недоступна до завершения проверки.",
+      MANUAL_REVIEW: "Платёж требует проверки оператором. Обновите статус заказа позже.",
+    };
+    r.info.append(node("p", messages[payment.status] || "Результат оплаты пока не подтверждён.", "muted"));
+    if (order.status === "EXPIRED")
+      r.info.append(node("p", "Резерв истёк. Билеты по этому заказу не выпускаются; результат отмены или возврата указан ниже.", "muted"));
+  }
+  if (order.refund) {
+    const messages = {
+      PENDING: "Возврат обрабатывается. Использование билетов временно заблокировано.",
+      UNKNOWN: "Результат возврата уточняется. Использование билетов временно заблокировано.",
+      REFUNDED: "Полный возврат подтверждён.",
+      CANCELLED: "Отмена без списания подтверждена.",
+      DECLINED: "Возврат отклонён. Обновите статус заказа.",
+      MANUAL_REVIEW: "Возврат требует проверки оператором. Использование билетов временно заблокировано.",
+    };
+    r.info.append(node("p", messages[order.refund.status] || "Результат возврата пока не подтверждён.", "muted"));
+  }
+  if (user?.role !== "customer") return;
+  r.actions.append(button("Обновить статус", async () => {
+    const data = await api("orders/" + idpath(order.id));
+    await load(data.order);
+  }));
+  if (order.status !== "RESERVED" || refundPending(order)) return;
+  if (bank) {
+    if (payment.form_url && ["PENDING", "DECLINED"].includes(payment.status) && payment.final !== true && bankLink(payment.form_url)) {
+      const link = node("a", payment.status === "DECLINED" ? "Продолжить оплату" : "Перейти на страницу Сбера");
+      link.href = payment.form_url;
+      link.rel = "noreferrer noopener";
+      link.referrerPolicy = "no-referrer";
+      r.actions.append(link);
+    } else if (payment.form_url) {
+      r.info.append(node("p", "Ссылка на оплату недоступна. Обновите статус заказа.", "error"));
+    }
+    if (payment.status === "NOT_STARTED" || payment.final === true && ["DECLINED", "CANCELLED"].includes(payment.status) && !order.refund)
+      r.actions.append(button("Оплатить на странице Сбера", () => payOrder(order.id)));
+  } else if (payment.provider === "mock" && payment.environment === "local") {
+    r.info.append(node("p", "Тестовая оплата: деньги не списываются, данные карты не нужны.", "muted"));
+    const scenario = paymentScenario();
+    r.actions.append(scenario, button("Оплатить тестово", () => payOrder(order.id, scenario.value)));
+  } else {
+    r.info.append(node("p", "Оплата недоступна. Обновите статус заказа.", "error"));
+  }
 }
 function permittedViews() {
   return !user
@@ -331,13 +410,19 @@ async function load(openOrder) {
       node("p", "Итого: " + money(cart.total_cents), "price"),
     );
     if ((cart.items || []).length) {
-      const scenario = paymentScenario();
+      const mock = data.payment_mode === "mock";
+      const bank = data.payment_mode === "sber-test";
+      if (!mock && !bank) {
+        $("content").append(node("p", "Оплата временно недоступна. Обновите страницу позже.", "error"));
+        return;
+      }
+      const scenario = mock ? paymentScenario() : null;
       const actions = node("div", undefined, "actions");
+      if (scenario) actions.append(scenario);
       actions.append(
-        scenario,
-        button("Оплатить тестово", async () => {
+        button(mock ? "Оплатить тестово" : "Оплатить на странице Сбера", async () => {
           const actor = user.id;
-          const selectedScenario = scenario.value;
+          const selectedScenario = scenario?.value;
           checkoutKeys[actor] ??= crypto.randomUUID();
           const { order } = await api("orders", "POST", {}, checkoutKeys[actor]);
           delete checkoutKeys[actor];
@@ -346,7 +431,7 @@ async function load(openOrder) {
         }),
       );
       $("content").append(
-        node("p", "Тестовая оплата: деньги не списываются, данные карты не нужны.", "muted"),
+        node("p", mock ? "Тестовая оплата: деньги не списываются, данные карты не нужны." : "Оплата на странице Сбера в тестовом контуре. Реквизиты карты вводятся на стороне банка.", "muted"),
         actions,
       );
     }
@@ -390,21 +475,8 @@ async function load(openOrder) {
       );
       if (order.id === openOrder?.id)
         showOrderDetails(r.info, openOrder);
-      if (user?.role === "customer" && order.status === "RESERVED") {
-        r.info.append(
-          node(
-            "p",
-            "Тестовая оплата: деньги не списываются, данные карты не нужны.",
-            "muted",
-          ),
-        );
-        const scenario = paymentScenario();
-        r.actions.append(
-          scenario,
-          button("Оплатить тестово", () => payOrder(order.id, scenario.value)),
-        );
-      }
-      if (user?.role === "customer" && !["CANCELLED", "REFUNDED", "EXPIRED"].includes(order.status))
+      orderPayment(r, order);
+      if (user?.role === "customer" && !refundPending(order) && !["CANCELLED", "REFUNDED", "EXPIRED"].includes(order.status))
         r.actions.append(
           button("Отменить / вернуть", () =>
             mutate("orders/" + idpath(order.id) + "/cancel"),
@@ -573,7 +645,12 @@ run(async () => {
     if (r.ok) user = (await r.json()).user;
   } catch {}
   renderAccount();
+  if (paymentReturn && user?.role === "customer") view = "orders";
   await load();
+  if (paymentReturn && !user) {
+    showAuth();
+    $("result").textContent = "Войдите в аккаунт, чтобы проверить результат оплаты в «Моих билетах».";
+  }
 });
 
 function statusText(status) {
@@ -659,7 +736,7 @@ $("auth-form").onsubmit = (e) => {
         ? "offers"
         : user.role === "admin"
           ? "applications"
-          : "catalog";
+          : paymentReturn ? "orders" : "catalog";
     await load();
   });
 };

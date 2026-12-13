@@ -18,9 +18,19 @@ ROOT = PLATFORM.parent
 GO_MODULES = ("gateway", "identity-service", "order-service", "payment-mock", "notification-service", "integration-mock")
 
 
+def local_provider_env(source):
+    # Acceptance/fault/load runs must not inherit merchant credentials or CA paths.
+    result = {key: value for key, value in source.items()
+              if not key.upper().startswith("SBER_")
+              and key.upper() not in {"PAYMENT_MODE", "COMPOSE_FILE", "COMPOSE_PROFILES", "COMPOSE_ENV_FILES"}}
+    result["PAYMENT_MODE"] = "mock"
+    return result
+
+
 def command(args, *, env=None, capture=True, stdin=None, timeout=60):
     return subprocess.run(
-        [str(arg) for arg in args], cwd=ROOT, env=env, input=stdin,
+        [str(arg) for arg in args], cwd=ROOT,
+        env=local_provider_env(os.environ if env is None else env), input=stdin,
         encoding="utf-8", capture_output=capture, check=True, timeout=timeout,
     ).stdout
 
@@ -40,11 +50,11 @@ class Stack:
     ports = {"http-router": 8080, "jaeger": 16686, "prometheus": 9090,
              "grafana": 3000, "integration-mock": 8083, "payment-mock": 8085}
 
-    def __init__(self, run_id, directory):
+    def __init__(self, run_id, directory, suite=None):
         self.project = f"netdosuga-at-{run_id}"
         self.directory = directory
         self.ha = directory / "ha"
-        self.env = dict(os.environ, ACCEPTANCE_HA_DIR=self.ha.as_posix(),
+        self.env = dict(local_provider_env(os.environ), ACCEPTANCE_HA_DIR=self.ha.as_posix(),
                         POSTGRES_PASSWORD="demo12345", GRAFANA_ADMIN_PASSWORD="demo12345",
                         MVP_SEED_PASSWORD="demo12345")
         self.env.setdefault("COMPOSE_PROGRESS", "plain")
@@ -54,6 +64,8 @@ class Stack:
             self.args.extend(["-f", PLATFORM / f"compose.{config}.yaml"])
         self.urls = {}
         self.primary = "pg-a"
+        self.suite = suite
+        self.sql_container = None
         self.owned = False
         self.observations = {}
 
@@ -78,13 +90,31 @@ class Stack:
         self.refresh_urls()
 
     def refresh_urls(self):
+        self.sql_container = None
         for service, port in self.ports.items():
             address = self.dc("port", service, port).strip()
             if not re.fullmatch(r"127\.0\.0\.1:[1-9][0-9]*", address):
                 raise ValueError(f"Unexpected Compose endpoint for {service}")
             self.urls[service] = "http://" + address
 
+        if self.suite in ("sanity", "functional", "browser", "load-catalog", "load-orders") and self.primary == "pg-a":
+            container = self.dc("ps", "-q", "pg-a").strip()
+            if not re.fullmatch(r"[0-9a-f]{64}", container):
+                raise ValueError("Invalid acceptance database container")
+            inspected = json.loads(command(["docker", "inspect", "--format",
+                                           '{"labels":{{json .Config.Labels}},"running":{{json .State.Running}}}',
+                                           container], env=self.env))
+            labels = inspected.get("labels") or {}
+            if (labels.get("com.docker.compose.project") != self.project
+                    or labels.get("com.docker.compose.service") != "pg-a" or inspected.get("running") is not True):
+                raise ValueError("Acceptance database container ownership mismatch")
+            self.sql_container = container
+
     def sql(self, sql, target=None, timeout=10):
+        if (target is None and self.primary == "pg-a" and self.sql_container
+                and self.suite in ("sanity", "functional", "browser", "load-catalog", "load-orders")):
+            return command(["docker", "exec", "-i", self.sql_container, "psql", "-XqAt", "-v", "ON_ERROR_STOP=1",
+                            "-U", "demo", "-d", "demo"], env=self.env, stdin=sql, timeout=timeout).strip()
         return self.dc("exec", "-T", target or self.primary, "psql", "-XqAt", "-v", "ON_ERROR_STOP=1",
                        "-U", "demo", "-d", "demo", stdin=sql, timeout=timeout).strip()
 
@@ -94,7 +124,12 @@ class Stack:
     def instrument_go(self):
         self.go_profiles = self.directory / "go-app"
         for module in GO_MODULES:
-            (self.go_profiles / module).mkdir(parents=True)
+            counters = self.go_profiles / module
+            counters.mkdir(parents=True)
+            if module == "integration-mock":
+                # This fresh directory contains counters only. UID 10001 needs
+                # create/traverse access; other users gain no read permission.
+                counters.chmod(0o733)
         self.env["ACCEPTANCE_GO_DIR"] = self.go_profiles.as_posix()
         self.args.extend(["-f", PLATFORM / "compose.instrumented.yaml"])
 
@@ -166,7 +201,7 @@ def main():
     run_id = uuid4().hex[:12]
     directory = PLATFORM / "test-results" / run_id
     directory.mkdir(parents=True, exist_ok=False)
-    stack = Stack(run_id, directory)
+    stack = Stack(run_id, directory, suite=args.suite)
     report = {"run_id": run_id, "source_sha256": source_hash(), "suite": args.suite, "status": "BLOCKED"}
     result = Results()
     started = time.monotonic()

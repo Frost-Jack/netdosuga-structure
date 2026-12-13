@@ -3,13 +3,14 @@
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from http.client import HTTPConnection
 import json
 import math
 from statistics import mean
 import subprocess
 import threading
 import time
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from acceptance_cases import case, quote, request, until
 from acceptance_run import command
@@ -66,6 +67,31 @@ def add_replica_counts(totals, headers):
             totals[header + ":" + instance] += 1
 
 
+class CatalogHTTPClient(HTTPConnection):
+    """One sequential L-01 API user, with no request retries."""
+
+    def __init__(self, base):
+        endpoint = urlsplit(base)
+        if endpoint.scheme != "http":
+            raise ValueError("Catalog load requires an HTTP origin")
+        super().__init__(endpoint.hostname, endpoint.port, timeout=5)
+        self.connections = 0
+
+    def connect(self):
+        super().connect()
+        self.connections += 1
+
+    def get(self, target):
+        try:
+            self.request("GET", target, headers={"Content-Type": "application/json"})
+            with self.getresponse() as response:
+                content = response.read()
+                return response.status, json.loads(content or "{}"), response.headers
+        except Exception:
+            self.close()
+            raise
+
+
 @case("L-01", "load-catalog")
 def catalog_load(t):
     from acceptance_browser import launch
@@ -80,7 +106,8 @@ def catalog_load(t):
                  500,10,10,CASE WHEN i <= {published} THEN 'PUBLISHED' ELSE 'DRAFT' END
           FROM generate_series(1,{published + 100}) i;""")
     out = t.stack.observations[t.name] = {"api_users": 99, "browser_users": 1, "published": 1000,
-                                         "drafts": 100, "steady_seconds": 300, "http_deadline_seconds": 5}
+                                         "drafts": 100, "steady_seconds": 300, "http_deadline_seconds": 5,
+                                         "api_connection_mode": "http/1.1-per-user-reuse"}
     filters = [{}, {}, {"city": fixture + "-0"}, {"city": fixture + "-0", "category": "music"}]
     failures = out["errors"] = []
     with monitoring(t), sync_playwright() as playwright, ThreadPoolExecutor(max_workers=99) as pool:
@@ -95,22 +122,32 @@ def catalog_load(t):
             time.sleep(max(0, scheduled - time.monotonic()))
             metrics, samples, errors = Counter(), [], []
             count = 0
-            while (began := time.monotonic()) < end:
-                parameters = filters[(user + count) % len(filters)]
-                count += 1
-                try:
-                    status, data, headers = request(t.base + "/api/v1/shop/catalog?" + urlencode(parameters))
-                    elapsed = time.monotonic() - began
-                    assert status == 200 and elapsed <= 5, f"status {status} or deadline exceeded"
-                    offers = data["offers"]
-                    assert len(offers) <= 200 and offers, "unexpected result size"
-                    assert all(row["status"] == "PUBLISHED" and all(row[key] == value for key, value in parameters.items()) for row in offers), "catalog mismatch"
-                    if began >= steady:
-                        samples.append(elapsed)
-                        add_replica_counts(metrics, headers)
-                except Exception as error:
-                    errors.append({"user": user, "attempt": count, "reason": type(error).__name__ + ": " + str(error)})
-            return metrics, samples, errors, count
+            client = CatalogHTTPClient(t.base)
+            try:
+                while (began := time.monotonic()) < end:
+                    parameters = filters[(user + count) % len(filters)]
+                    count += 1
+                    try:
+                        status, data, headers = client.get("/api/v1/shop/catalog?" + urlencode(parameters))
+                        elapsed = time.monotonic() - began
+                        assert status == 200 and elapsed <= 5, f"status {status} or deadline exceeded"
+                        offers = data["offers"]
+                        assert len(offers) <= 200 and offers, "unexpected result size"
+                        assert all(row["status"] == "PUBLISHED" and all(row[key] == value for key, value in parameters.items()) for row in offers), "catalog mismatch"
+                        if began >= steady:
+                            samples.append(elapsed)
+                            add_replica_counts(metrics, headers)
+                    except Exception as error:
+                        client.close()
+                        failure = {"user": user, "attempt": count, "reason": type(error).__name__}
+                        for field in ("errno", "winerror"):
+                            value = getattr(error, field, None)
+                            if type(value) is int:
+                                failure[field] = value
+                        errors.append(failure)
+            finally:
+                client.close()
+            return metrics, samples, errors, count, client.connections
 
         futures = [pool.submit(worker, user) for user in range(99)]
         ready = []
@@ -134,15 +171,16 @@ def catalog_load(t):
             finally:
                 context.close()
         browser.close()
-        replicas, api, requested = Counter(), [], 0
+        replicas, api, requested, connections = Counter(), [], 0, 0
         for future in futures:
-            counts, times, errors, attempts = future.result()
+            counts, times, errors, attempts, opened = future.result()
             replicas.update(counts)
             api.extend(times)
             failures.extend(errors)
             requested += attempts
+            connections += opened
     out.update(api=latency(api), browser_readiness=latency(ready), rps=round(len(api) / 300, 2), replicas=dict(replicas),
-               api_attempts=requested, browser_attempts=60)
+               api_attempts=requested, browser_attempts=60, api_new_connections=connections)
     out["backlog"] = reconcile_events(t, "o.customer_id LIKE " + quote(t.prefix + "%"))
     t.assertFalse(failures, f"{len(failures)} unexpected requests or navigations")
     t.assertEqual(len(ready), 60)
@@ -238,13 +276,18 @@ def checkout_load(t):
         SELECT o.id,o.status,o.total_cents,o.commission_cents,
           (SELECT count(*) FROM business_tickets k WHERE k.order_id=o.id AND k.status='VALID' AND k.offer_id={quote(oid)}) AS tickets,
           (SELECT count(*) FROM payment_mock.effects p WHERE p.order_id=o.id AND p.kind='payment' AND p.amount_cents=1000) AS payments,
-          (SELECT count(*) FROM business_refund_attempts f WHERE f.order_id=o.id) AS unresolved
+          (SELECT count(*) FROM business_refund_attempts f WHERE f.order_id=o.id) AS unresolved,
+          (SELECT count(*) FROM business_payment_operations p WHERE p.order_id=o.id AND p.kind='payment'
+             AND p.status='SUCCEEDED' AND p.final AND p.provider='mock' AND p.environment='local'
+             AND p.amount_cents=1000 AND p.currency='RUB') AS terminal_payments,
+          (SELECT count(*) FROM business_payment_operations p WHERE p.order_id=o.id AND NOT p.final) AS active_operations,
+          (SELECT count(*) FROM payment_mock.effects p WHERE p.order_id=o.id) AS all_effects
         FROM business_orders o WHERE {filter_orders}
     """)
     backlog = reconcile_events(t, filter_orders)
     t.assertEqual({row["id"] for row in rows}, verified)
-    t.assertTrue(all((row["status"], row["total_cents"], row["commission_cents"], row["tickets"], row["payments"], row["unresolved"])
-                     == ("PAID", 1000, 100, 1, 1, 0) for row in rows))
+    t.assertTrue(all((row["status"], row["total_cents"], row["commission_cents"], row["tickets"], row["payments"], row["unresolved"], row["terminal_payments"], row["active_operations"], row["all_effects"])
+                     == ("PAID", 1000, 100, 1, 1, 0, 1, 0, 1) for row in rows))
     t.assertEqual(t.stock(oid), (5000 - len(verified),))
     t.assertEqual(backlog["events"], 2 * len(verified))
     t.assertEqual(len(verified), attempts)

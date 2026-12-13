@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -81,6 +82,7 @@ func TestMockRoutesAndMetrics(t *testing.T) {
 }
 
 func TestMockLocalStartupValidatesConfiguration(t *testing.T) {
+	t.Setenv("BUSINESS_DELIVERY_STORE", filepath.Join(t.TempDir(), "deliveries.jsonl"))
 	t.Setenv("APP_ENV", "local")
 	t.Setenv("MOCK_MODE", "true")
 	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "127.0.0.1:1")

@@ -33,6 +33,7 @@ def page_for(t, actor=None, width=1440):
 
     with sync_playwright() as playwright:
         browser = launch(playwright, t.browser)
+        t.stack.observations["browser"] = {"name": t.browser, "version": browser.version}
         (t.stack.directory / "browser-version.txt").write_text(f"{t.browser} {browser.version}\n", encoding="utf-8")
         context = browser.new_context(base_url=t.base, viewport={"width": width, "height": 950})
         if actor:
@@ -373,3 +374,248 @@ def browser_empty_cart(t):
         card(page, offer).get_by_role("button", name="Убрать").click()
         expect(page.locator("#content")).to_contain_text("В корзине пока нет билетов")
         expect(page.get_by_role("button", name="Оплатить тестово")).to_have_count(0)
+
+
+@case("UI-payment-diagnostics", "browser")
+def browser_payment_diagnostics(t):
+    t.actors("c1", "v1")
+    a, _, order = t.control_order("PAID")
+    ticket = next(item for item in order["tickets"] if item["offer_id"] == a)
+    with page_for(t, "c1") as page:
+        select_view(page, "orders")
+        page.get_by_role("button", name="Подробнее").click()
+        panel = page.locator("#json").text_content()
+        t.assertFalse(any(item["code"] in panel for item in order["tickets"]), "ticket code in diagnostics")
+    with page_for(t, "v1") as page:
+        select_view(page, "sales")
+        page.locator('#redeem input[name="code"]').fill(ticket["code"])
+        page.get_by_role("button", name="Погасить билет").click()
+        from playwright.sync_api import expect
+        expect(page.locator("#result")).to_have_class("success")
+        t.assertFalse(ticket["code"] in page.locator("#json").text_content(), "redemption path exposes ticket code")
+
+
+def sber_browser_fixture(page, t, status="NOT_STARTED", refund=None, link=None):
+    """Local HTTP contract fixture; no request is sent to a payment gateway."""
+    from urllib.parse import urlsplit
+    payment_url = "https://ecomtest.sberbank.ru/pp/pay_ru?orderId=a67b0ced-c9a4-4cfb-bce3-b9595afaafc1"
+    order = {"id": "browser-sber-order", "status": "RESERVED", "created_at": "2026-01-01T10:00:00Z",
+             "total_cents": 1000, "items": [], "tickets": [],
+             "payment": {"provider": "sber", "environment": "test", "status": status}}
+    if status in ("SUCCEEDED", "CANCELLED", "REFUNDED"):
+        order["status"] = "PAID" if status == "SUCCEEDED" else "CANCELLED"
+    if link:
+        order["payment"]["form_url"] = payment_url if link is True else link
+    if refund:
+        order["status"] = "PAID"
+        order["refund"] = {"status": refund}
+        order["tickets"] = [{"status": "VALID", "code": "fixture-private-ticket"}]
+        if refund in ("REFUNDED", "CANCELLED"):
+            order["status"] = "CANCELLED"
+            order["payment"]["status"] = refund
+            order["tickets"][0]["status"] = "REVOKED"
+    state = {"order": order, "mode": "sber-test", "pay_bodies": [], "refreshes": 0, "paid_on_refresh": False, "bank_requests": []}
+
+    def shop(route):
+        request = route.request
+        path = urlsplit(request.url).path.removeprefix("/api/v1/shop/")
+        if path == "catalog":
+            data = {"offers": []}
+        elif path == "cart":
+            data = {"cart": {"items": [{"offer_id": "fixture-offer", "title": "Билет", "quantity": 1, "total_cents": 1000}], "total_cents": 1000}}
+        elif path == "orders" and request.method == "GET":
+            data = {"orders": [order]}
+        elif path == "orders":
+            data = {"order": order}
+        elif path == "orders/browser-sber-order/pay":
+            state["pay_bodies"].append(request.post_data_json)
+            if order["payment"].get("final") is True or order["payment"]["status"] == "NOT_STARTED":
+                order["payment"]["attempt_number"] = order["payment"].get("attempt_number", 0) + 1
+            order["payment"].update(status="PENDING", final=False, form_url=payment_url)
+            data = {"order": order}
+        elif path == "orders/browser-sber-order":
+            state["refreshes"] += 1
+            if state["paid_on_refresh"]:
+                order["status"] = "PAID"
+                order["payment"] = {"provider": "sber", "environment": "test", "status": "SUCCEEDED"}
+                order["tickets"] = [{"status": "VALID", "code": "fixture-private-ticket"}]
+            data = {"order": order}
+        else:
+            raise AssertionError("unexpected shop operation in bank browser fixture")
+        route.fulfill(json={**data, "payment_mode": state["mode"], "demo": True, "trace_id": "0" * 32})
+
+    def bank(route):
+        state["bank_requests"].append({"no_referrer": not route.request.headers.get("referer")})
+        route.fulfill(content_type="text/html", body="<p>Local hosted-page navigation fixture</p>")
+
+    page.route("**/api/v1/shop/**", shop)
+    page.route("https://ecomtest.sberbank.ru/**", bank)
+    return state
+
+
+@case("UI-sber-cart-return", "browser")
+def browser_sber_cart_return(t):
+    from playwright.sync_api import expect
+    t.actors("c1")
+    with page_for(t, "c1") as page:
+        state = sber_browser_fixture(page, t)
+        select_view(page, "cart")
+        expect(page.get_by_label("Сценарий оплаты")).to_have_count(0)
+        page.get_by_role("button", name="Оплатить на странице Сбера").click()
+        link = page.get_by_role("link", name="Перейти на страницу Сбера")
+        expect(link).to_be_visible()
+        t.assertTrue(state["pay_bodies"] == [{}], "bank payment must not contain client scenario or financial fields")
+        panel = page.locator("#json").text_content()
+        t.assertFalse("form_url" in panel or "ecomtest.sberbank.ru" in panel, "payment URL in diagnostics")
+        record_coverage(t, page)
+        link.click()
+        page.get_by_text("Local hosted-page navigation fixture").wait_for()
+        t.assertTrue(state["bank_requests"] == [{"no_referrer": True}], "bank navigation must be intercepted and omit Referer")
+        page.goto(t.base + "/?payment_return=1&orderId=untrusted&status=PAID")
+        expect(page.locator("#content.orders")).to_contain_text("Ожидает оплаты")
+        t.assertTrue(page.url == t.base + "/", "bank return query must be cleared")
+        expect(page.locator(".ticket code")).to_have_count(0)
+        state["paid_on_refresh"] = True
+        page.get_by_role("button", name="Обновить статус").click()
+        expect(page.locator("#content.orders")).to_contain_text("Оплачен")
+        expect(page.locator(".order-details .ticket code")).to_have_count(1)
+        t.assertEqual(state["refreshes"], 1)
+
+
+@variants("UI-sber-status", {status: status for status in (
+    "NOT_STARTED", "REGISTERING", "PENDING", "DECLINED", "UNKNOWN", "MANUAL_REVIEW", "CANCELLED", "REFUNDED", "SUCCEEDED")}, "browser")
+def browser_sber_status(t, status):
+    from playwright.sync_api import expect
+    t.actors("c1")
+    with page_for(t, "c1") as page:
+        sber_browser_fixture(page, t, status=status, link=status in ("PENDING", "DECLINED"))
+        select_view(page, "orders")
+        expect(page.get_by_label("Сценарий оплаты")).to_have_count(0)
+        expect(page.get_by_role("button", name="Оплатить тестово")).to_have_count(0)
+        expect(page.get_by_role("button", name="Оплатить на странице Сбера")).to_have_count(int(status == "NOT_STARTED"))
+        expect(page.locator('#content a[href^="https://"]')).to_have_count(int(status in ("PENDING", "DECLINED")))
+        expect(page.get_by_role("button", name="Обновить статус")).to_be_visible()
+
+
+@variants("UI-sber-refund", {status: status for status in ("PENDING", "UNKNOWN", "MANUAL_REVIEW", "REFUNDED", "CANCELLED", "DECLINED")}, "browser")
+def browser_sber_refund(t, status):
+    from playwright.sync_api import expect
+    t.actors("c1")
+    with page_for(t, "c1") as page:
+        state = sber_browser_fixture(page, t, status="SUCCEEDED", refund=status)
+        if status == "PENDING":
+            state["order"]["status"] = "RESERVED"
+            state["order"]["payment"]["status"] = "NOT_STARTED"
+        select_view(page, "orders")
+        page.get_by_role("button", name="Подробнее").click()
+        blocked = status in ("PENDING", "UNKNOWN", "MANUAL_REVIEW", "REFUNDED", "CANCELLED")
+        expect(page.get_by_role("button", name="Отменить / вернуть")).to_have_count(int(not blocked))
+        expect(page.get_by_role("button", name="Скопировать код")).to_have_count(int(not blocked))
+        expect(page.get_by_role("button", name="Оплатить на странице Сбера")).to_have_count(0)
+        if status == "REFUNDED":
+            expect(page.locator("#content")).to_contain_text("Полный возврат подтверждён")
+        elif status == "CANCELLED":
+            expect(page.locator("#content")).to_contain_text("Отмена без списания подтверждена")
+            t.assertFalse("возврат" in page.locator("#content").text_content().lower(), "cancellation without debit must not claim refund")
+
+
+@variants("UI-sber-expired", {status: status for status in ("MANUAL_REVIEW", "DECLINED")}, "browser")
+def browser_sber_expired(t, status):
+    from playwright.sync_api import expect
+    t.actors("c1")
+    with page_for(t, "c1") as page:
+        state = sber_browser_fixture(page, t, status=status, refund="MANUAL_REVIEW" if status == "MANUAL_REVIEW" else "PENDING", link=status == "DECLINED")
+        state["order"]["status"] = "EXPIRED"
+        select_view(page, "orders")
+        expect(page.locator("#content")).to_contain_text("Резерв истёк")
+        text = page.locator("#content").text_content()
+        t.assertFalse("Билеты появятся" in text or "можно продолжить" in text, "expired payment must not promise tickets or another payment")
+        expect(page.locator('#content a[href^="https://"]')).to_have_count(0)
+        expect(page.get_by_role("button", name="Оплатить на странице Сбера")).to_have_count(0)
+
+
+@variants("UI-sber-final-retry", {status: status for status in ("DECLINED", "CANCELLED")}, "browser")
+def browser_sber_final_retry(t, status):
+    from playwright.sync_api import expect
+    t.actors("c1")
+    with page_for(t, "c1") as page:
+        state = sber_browser_fixture(page, t, status=status)
+        state["order"]["status"] = "RESERVED"
+        state["order"]["payment"]["final"] = True
+        state["order"]["payment"]["attempt_number"] = 1
+        select_view(page, "orders")
+        page.get_by_role("button", name="Оплатить на странице Сбера").click()
+        expect(page.get_by_role("link", name="Перейти на страницу Сбера")).to_be_visible()
+        t.assertTrue(state["pay_bodies"] == [{}], "a verified final attempt can retry without client financial fields")
+        payment = state["order"]["payment"]
+        t.assertTrue(payment["status"] == "PENDING" and payment["final"] is False and payment["attempt_number"] == 2, "new attempt must increment its number and remain non-final")
+
+
+@case("UI-sber-unsafe-link", "browser")
+def browser_sber_unsafe_link(t):
+    from playwright.sync_api import expect
+    t.actors("c1")
+    with page_for(t, "c1") as page:
+        state = sber_browser_fixture(page, t, status="PENDING", link="https://other.invalid/payment")
+        select_view(page, "orders")
+        expect(page.locator('#content a[href^="https://"]')).to_have_count(0)
+        expect(page.locator("#content")).to_contain_text("Ссылка на оплату недоступна")
+        t.assertEqual(state["bank_requests"], [])
+
+
+@case("UI-sber-zero-id", "browser")
+def browser_sber_zero_id(t):
+    from playwright.sync_api import expect
+    t.actors("c1")
+    with page_for(t, "c1") as page:
+        state = sber_browser_fixture(page, t, status="PENDING", link="https://ecomtest.sberbank.ru/pp/pay_ru?orderId=00000000-0000-0000-0000-000000000000")
+        select_view(page, "orders")
+        expect(page.locator("#content")).to_contain_text("Ссылка на оплату недоступна")
+        expect(page.locator('#content a[href^="https://"]')).to_have_count(0)
+        t.assertEqual(state["bank_requests"], [])
+
+
+@case("UI-sber-pending-final", "browser")
+def browser_sber_pending_final(t):
+    from playwright.sync_api import expect
+    t.actors("c1")
+    with page_for(t, "c1") as page:
+        state = sber_browser_fixture(page, t, status="PENDING", link=True)
+        state["order"]["payment"]["final"] = True
+        select_view(page, "orders")
+        expect(page.get_by_role("button", name="Обновить статус")).to_be_visible()
+        expect(page.locator('#content a[href^="https://"]')).to_have_count(0)
+        t.assertEqual(state["bank_requests"], [])
+
+
+@case("UI-sber-return-login", "browser")
+def browser_sber_return_login(t):
+    from playwright.sync_api import expect
+    with page_for(t) as page:
+        sber_browser_fixture(page, t, status="PENDING", link=True)
+        page.route("**/api/v1/auth/login", lambda route: route.fulfill(json={"user": {"id": "fixture-customer", "name": "Покупатель", "role": "customer"}}))
+        page.goto(t.base + "/?payment_return=1&mdOrder=untrusted")
+        expect(page.locator("#auth")).to_be_visible()
+        t.assertTrue(page.url == t.base + "/", "return query must be cleared before login")
+        page.locator('#auth-form [name="email"]').fill("fixture@example.test")
+        page.locator('#auth-form [name="password"]').fill("fixture-password")
+        page.locator("#auth-submit").click()
+        expect(page.locator("#content.orders")).to_contain_text("Ожидает оплаты")
+        expect(page.get_by_role("link", name="Перейти на страницу Сбера")).to_be_visible()
+
+
+@case("UI-sber-legacy-mock", "browser")
+def browser_sber_legacy_mock(t):
+    from playwright.sync_api import expect
+    t.actors("c1")
+    with page_for(t, "c1") as page:
+        state = sber_browser_fixture(page, t)
+        state["order"]["payment"] = {"provider": "mock", "environment": "local", "status": "NOT_STARTED"}
+        select_view(page, "orders")
+        expect(page.get_by_label("Сценарий оплаты")).to_be_visible()
+        expect(page.get_by_role("button", name="Оплатить тестово")).to_be_visible()
+        expect(page.get_by_role("button", name="Оплатить на странице Сбера")).to_have_count(0)
+        state["mode"] = "unavailable"
+        select_view(page, "cart")
+        expect(page.get_by_role("button", name="Оплатить тестово")).to_have_count(0)
+        expect(page.locator("#content")).to_contain_text("Оплата временно недоступна")

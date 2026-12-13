@@ -1,0 +1,13 @@
+# Optional additional trust for both bank clients; pass after compose.ha.yaml.
+services:
+  order-a: &sber-ca
+    environment:
+      SBER_CA_FILE: /run/netdosuga/sber-ca.pem
+    volumes:
+      - type: bind
+        source: ${SBER_CA_FILE:?Set SBER_CA_FILE to an existing trusted PEM file}
+        target: /run/netdosuga/sber-ca.pem
+        read_only: true
+        bind:
+          create_host_path: false
+  order-b: *sber-ca

@@ -5,11 +5,12 @@ import base64
 from datetime import datetime, timezone
 import json
 import os
+import re
 import shutil
 import time
 from uuid import uuid4
 
-from acceptance_cases import case, quote, request, until, variants
+from acceptance_cases import assert_cancelled, assert_paid, case, quote, request, until, variants
 from acceptance_run import PLATFORM, command
 
 TOPIC = "netdosuga.business.events.v1"
@@ -30,39 +31,53 @@ def stopped(t, *services):
         recover(t, *services)
 
 
-@variants("H-01", {"gateway": ("gateway-a", "X-Gateway-Instance", "api-gateway-b"),
-                    "orders": ("order-a", "X-Order-Instance", "orders-service-b")}, "faults")
+@variants("H-01", {"gateway": ("gateway-a", "X-Gateway-Instance", "api-gateway-b", "http-router", "service8080/node0"),
+                    "orders": ("order-a", "X-Order-Instance", "orders-service-b", "grpc-router", "grpc/a")}, "faults")
 def loses_replica(t, fixture):
-    service, header, endpoint = fixture
+    service, header, endpoint, router, backend = fixture
     a, b = t.control_cart()
-    failures = []
+    key = t.prefix
+    transition = []
+    def down_events():
+        logs = t.stack.dc("logs", "--no-color", "--no-log-prefix", router, timeout=3)
+        return len(re.findall(r"\bServer " + re.escape(backend) + r"(?: \('[^'\r\n]*'\))? is DOWN\b", logs))
+    before = down_events()
     with stopped(t, service):
-        def read_remaining():
+        first = None
+        # Observe both operations during transition; never retry an unexpected status.
+        for operation, path in (("read", "catalog"), ("checkout", "orders")):
             try:
-                status, _, headers = request(t.base + "/api/v1/shop/catalog", raw=True, timeout=3)
-                if status == 200 and headers[header] == endpoint:
-                    return True
-                failures.append(status)
+                status, value, _ = request(t.base + "/api/v1/shop/" + path,
+                                           "POST" if operation == "checkout" else "GET",
+                                           {} if operation == "checkout" else None,
+                                           {"Cookie": "nd_session=" + t.tokens["c1"], "Idempotency-Key": key}, raw=True, timeout=3)
             except (OSError, TimeoutError) as error:
-                failures.append(type(error).__name__)
-            return False
-
-        def checkout_during_loss():
-            try:
-                return t.checkout()
-            except (AssertionError, ValueError, OSError) as error:
-                failures.append("checkout " + type(error).__name__)
-                return None
-
-        first = checkout_during_loss()
-        until(read_remaining, 15)
-        order = t.checkout()
-        if first:
-            t.assertEqual(first["id"], order["id"])
-        t.assertEqual(t.checkout()["id"], order["id"])
+                transition.append({"operation": operation, "error": type(error).__name__})
+                continue
+            transition.append({"operation": operation, "http_status": status})
+            t.assertIn(status, (200, 201, 502, 503, 504) if operation == "checkout" else (200, 502, 503, 504))
+            if operation == "checkout" and status in (200, 201):
+                value = json.loads(value)
+                t.assertIs(value.get("demo"), True)
+                t.assertRegex(value.get("trace_id", ""), r"^[0-9a-f]{32}$")
+                first = value["order"]
+        # Comparing event counts avoids host/daemon clock skew and stale DOWN logs.
+        until(lambda: down_events() > before, 15)
+        order = first
+        for _ in range(2):
+            status, _, headers = request(t.base + "/api/v1/shop/catalog", raw=True, timeout=3)
+            t.assertEqual(status, 200)
+            t.assertEqual(headers[header], endpoint)
+            current = t.checkout(key=key)
+            if order is not None:
+                t.assertEqual(current["id"], order["id"])
+            order = current
+        t.assertEqual(t.rows(f"SELECT id,status FROM business_orders WHERE customer_id={quote(t.actor_ids['c1'])} AND idempotency_key={quote(key)}"),
+                      [{"id": order["id"], "status": "RESERVED"}])
         t.assertEqual(t.stock(a, b), (0, 1))
         t.assertEqual(len(t.events(order["id"], "order.created")), 1)
-        t.stack.observations[t.name] = {"order_id": order["id"], "transient_errors": failures}
+        t.stack.observations[t.name] = {"order_id": order["id"], "backend_down_confirmed": True,
+                                      "transition_attempts": transition, "resolved_checkout_order_id": order["id"]}
 
 
 def postgres(t, action, timeout=55):
@@ -158,7 +173,7 @@ def repeat_bootstrap(t):
     baseline = (t.rows("SELECT * FROM schema_migrations ORDER BY version"),
                 t.rows("SELECT id FROM identity.users WHERE id NOT LIKE 'test-%' ORDER BY id"),
                 t.rows("SELECT id FROM business_offers WHERE id LIKE 'offer-demo-%' ORDER BY id"))
-    t.assertEqual([row["version"] for row in baseline[0]], list(range(1, 7)))
+    t.assertEqual([row["version"] for row in baseline[0]], list(range(1, 8)))
     t.assertEqual(len(baseline[1]), 5)
     t.assertTrue(baseline[2])
     t.stack.dc("up", "-d", "--build", "--wait", "--wait-timeout", "90", timeout=120)
@@ -280,6 +295,40 @@ def send_before_commit(t):
     until(caught_up, 15)
 
 
+@case("N-20c", "faults")
+def send_before_commit_mail_restart(t):
+    event = event_payload(t)
+    eid = event["event_id"]
+    try:
+        with reject_write(t, "INSERT", "business_notifications", f"NEW.event_id = {quote(eid)}"):
+            publish(t, json.dumps(event))
+            until(lambda: mail_count(t, eid) == 1, 20)
+            t.assertEqual(notification_count(t, eid), 0)
+            t.stack.dc("stop", "-t", "2", "notification-service", timeout=15)
+            t.stack.dc("restart", "-t", "2", "integration-mock", timeout=20)
+            recover(t, "integration-mock")
+            t.stack.refresh_urls()
+            def mock_ready():
+                try:
+                    return request(t.stack.urls["integration-mock"] + "/readyz", raw=True)[0] == 200
+                except (OSError, TimeoutError):
+                    return False
+            until(mock_ready, 15)
+            # This assertion runs while the consumer remains stopped: redelivery
+            # cannot conceal loss of the original effect during the mock restart.
+            t.assertEqual(mail_count(t, eid), 1)
+            t.assertEqual(notification_count(t, eid), 0)
+    finally:
+        recover(t, "notification-service")
+    until(lambda: notification_count(t, eid) == 1, 20)
+    t.assertEqual(mail_count(t, eid), 1)
+    def caught_up():
+        rows = kafka(t, "kafka-consumer-groups.sh", "--describe", "--group", GROUP, timeout=10).splitlines()
+        offsets = [row.split() for row in rows if row.split()[:2] == [GROUP, TOPIC]]
+        return offsets and all(len(row) > 5 and row[5] == "0" for row in offsets)
+    until(caught_up, 15)
+
+
 @variants("N-12b", {"payment-rollback": "pay"}, "faults")
 @variants("N-13b", {"refund-rollback": "cancel"}, "faults")
 def failed_commit(t, action):
@@ -288,14 +337,41 @@ def failed_commit(t, action):
     scope = f"NEW.id={quote(order['id'])} AND NEW.status={quote(target)}"
     with reject_write(t, "UPDATE", "business_orders", scope):
         t.order_change(order, action, expected=503, code="UNAVAILABLE")
-    if action == "cancel":
-        ticket = next(row for row in order["tickets"] if row["offer_id"] == a)
-        t.redeem(ticket, expected=409, code="REFUND_PENDING")
-    t.assertEqual(t.effects(order["id"])[0]["kind"], "payment")
-    cancelled = t.order_change(order, "cancel")["order"]
+        payments = [effect for effect in t.effects(order["id"]) if effect["kind"] == "payment"]
+        t.assertEqual([(effect["kind"], effect["amount_cents"]) for effect in payments], [("payment", 390000)])
+        if action == "cancel":
+            ticket = next(row for row in order["tickets"] if row["offer_id"] == a)
+            t.redeem(ticket, expected=409, code="REFUND_PENDING")
+        else:
+            t.order_change(order, "cancel")
+            until(lambda: int(t.sql(f"SELECT count(*) FROM business_refund_attempts WHERE order_id={quote(order['id'])};")) == 1)
+    t.order_change(order, "cancel")
+    def completed():
+        result = t.shop("orders/" + order["id"], actor="c1")["order"]
+        return result if result["status"] == "CANCELLED" else None
+    cancelled = until(completed)
     t.assertEqual(cancelled["status"], "CANCELLED")
     t.assertEqual(t.stock(a, b), (2, 2))
     t.assertEqual([ticket["status"] for ticket in cancelled["tickets"]], ["REVOKED"] * (3 if action == "cancel" else 0))
     effects = [effect for effect in t.effects(order["id"]) if effect["kind"] in ("payment", "refund")]
     t.assertEqual([(effect["kind"], effect["amount_cents"]) for effect in effects], [("payment", 390000), ("refund", 390000)])
     t.assertEqual(len(t.events(order["id"], "order.cancelled")), 1)
+
+
+@case("N-12b-auto-recovery", "faults")
+def failed_payment_commit_auto_recovery(t):
+    a, b, order = t.control_order()
+    scope = f"NEW.id={quote(order['id'])} AND NEW.status='PAID'"
+    with reject_write(t, "UPDATE", "business_orders", scope):
+        t.order_change(order, "pay", expected=503, code="UNAVAILABLE")
+    # SQL alone observes recovery: no GET or repeated command may drive it.
+    until(lambda: t.sql(f"SELECT status FROM business_orders WHERE id={quote(order['id'])};") == "PAID")
+    paid = t.shop("orders/" + order["id"], actor="c1")["order"]
+    assert_paid(t, paid, a, b)
+    t.order_change(paid, "cancel")
+    def completed():
+        result = t.shop("orders/" + order["id"], actor="c1")["order"]
+        return result if result["status"] == "CANCELLED" else None
+    cancelled = until(completed)
+    assert_cancelled(t, cancelled, (a, b), True)
+    t.assertEqual(len(t.events(order["id"], "order.paid")), 1)

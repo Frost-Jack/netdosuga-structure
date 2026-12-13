@@ -18,7 +18,7 @@ The baseline remains available with `docker compose -f platform/compose.yaml up 
 | http://localhost:9090 | Prometheus targets and queries |
 | http://localhost:8086 | Read-only Kafbat Kafka UI |
 
-Seed logins are buyer@netdosuga.local, buyer2@netdosuga.local, vendor@netdosuga.local, vendor2@netdosuga.local and admin@netdosuga.local. The initial password is `demo12345`, configurable through MVP_SEED_PASSWORD before first initialization. The payment and email providers are explicitly local mocks. No card data is accepted. Kafka, PostgreSQL and provider APIs stay on the internal network.
+Seed logins are buyer@netdosuga.local, buyer2@netdosuga.local, vendor@netdosuga.local, vendor2@netdosuga.local and admin@netdosuga.local. The initial password is `demo12345`, configurable through MVP_SEED_PASSWORD before first initialization. Email and the default payment provider run locally. [Sber test acquiring](SBER.md) requires explicit configuration on the order replicas. No card data is accepted. Kafka, PostgreSQL and mock APIs stay on the internal network.
 
 Run acceptance tests in the separate test Compose project:
 

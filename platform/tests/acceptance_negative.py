@@ -1,6 +1,7 @@
 """Validation and transactional invariants observed through the public API."""
 
 from collections import Counter
+import json
 import time
 
 from acceptance_cases import case, concurrent, quote, request, until, variants
@@ -185,6 +186,32 @@ def malformed_shop_body(t, raw):
     t.assertEqual(t.stock(oid), (2,))
 
 
+@variants("N-06e", {
+    "quantity-precision": ("quantity", b"1.0000000000000001"),
+    "price-precision": ("price_cents", b"199.00000000000001"),
+    "capacity-precision": ("capacity", b"2.0000000000000001"),
+    "capacity-null": ("capacity", b"null"),
+})
+def raw_numeric_fields(t, variant):
+    field, literal = variant
+    t.actors("c1")
+    oid = t.offer()
+    t.cart_item(oid, 1)
+    before = (t.shop("cart", actor="c1")["cart"], t.shop("offers", actor="v1")["offers"],
+              t.stock(oid), t.shop("orders", actor="c1")["orders"])
+    if field == "quantity":
+        raw = b'{"offer_id":' + json.dumps(oid).encode() + b',"quantity":' + literal + b'}'
+        t.shop("cart/items", "POST", raw, actor="c1", expected=400, code="INVALID_QUANTITY")
+    else:
+        fields = t.update_fields(price_cents=150000, capacity=2)
+        fields.pop(field)
+        raw = json.dumps(fields).encode()[:-1] + b',"' + field.encode() + b'":' + literal + b'}'
+        t.shop(f"offers/{oid}", "PATCH", raw, actor="v1", expected=400, code="INVALID_AMOUNT_OR_CAPACITY")
+    after = (t.shop("cart", actor="c1")["cart"], t.shop("offers", actor="v1")["offers"],
+             t.stock(oid), t.shop("orders", actor="c1")["orders"])
+    t.assertEqual(after, before)
+
+
 @variants("N-07a", {"missing-order": True, "draft-in-cart": False})
 def missing_entity(t, order):
     t.actors("c1")
@@ -294,8 +321,27 @@ def failed_provider_operation(t, variant):
     started = time.monotonic()
     t.order_change(order, action, scenario, expected=status, code=code)
     t.assertLess(time.monotonic() - started, 5)
-    t.assertEqual(t.snapshot(order["id"], (a, b)), before)
+    after = t.snapshot(order["id"], (a, b))
+    metadata = "refund" if action == "cancel" else "payment"
+    previous, current = dict(before[0]), dict(after[0])
+    old_operation = previous.pop(metadata, None)
+    operation = dict(current.pop(metadata))
+    # Only the attempted operation metadata may change. Compare every business
+    # field and all inventory, provider effects and event IDs as before.
+    t.assertEqual((current, *after[1:]), (previous, *before[1:]))
+    reason = operation.pop("reason", None)
+    if scenario == "timeout":
+        t.assertIn(reason, ("MOCK_TIMEOUT", "RECONCILIATION_FAILED"))
+    else:
+        t.assertIsNone(reason)
+    expected_operation = {"status": "UNKNOWN" if scenario == "timeout" else "DECLINED",
+                          "final": scenario != "timeout", "attempt_number": 1}
+    if action == "pay":
+        expected_operation.update(provider=old_operation["provider"], environment=old_operation["environment"])
+    t.assertEqual(operation, expected_operation)
     if action == "cancel":
+        t.assertEqual(t.rows(f"SELECT count(*) AS pending FROM business_refund_attempts WHERE order_id={quote(order['id'])}"),
+                      [{"pending": 0}])
         ticket = next(entry for entry in order["tickets"] if entry["offer_id"] == a)
         t.assertEqual(t.redeem(ticket)["ticket"]["status"], "REDEEMED")
 
@@ -348,3 +394,16 @@ def round_per_position(t):
     t.assertEqual((paid["total_cents"], paid["commission_cents"]), (300, 29))
     t.assertEqual({row["offer_id"]: row["commission_cents"] for row in paid["items"]}, {a: 19, b: 10})
     t.assertEqual(t.shop("sales", actor="v1")["net_cents"], 271)
+
+
+@variants("N-10c", {action + "-" + field: (action, field) for action in ("pay", "cancel")
+                     for field in ("amount_cents", "total_cents", "currency", "provider", "environment",
+                                   "result", "status", "payment_id", "refund_id", "return_url", "returnUrl", "form_url")})
+def forged_payment_fields(t, variant):
+    action, field = variant
+    a, b, order = t.control_order("PAID" if action == "cancel" else "RESERVED")
+    before = t.snapshot(order["id"], (a, b))
+    value = 1 if field.endswith("cents") else "untrusted"
+    t.shop("orders/" + order["id"] + "/" + action, "POST", {field: value}, actor="c1",
+           expected=400, code="INVALID_PAYMENT_REQUEST")
+    t.assertEqual(t.snapshot(order["id"], (a, b)), before)
