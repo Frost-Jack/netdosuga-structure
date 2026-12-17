@@ -1,5 +1,7 @@
 # API gateway
 
+Developer diagnostics are opt-in: open `http://127.0.0.1:8080/?dev=1` to show the request/trace panel. Without that URL parameter the panel is absent from the live DOM and response diagnostics are not collected by the UI. The setting is not persisted; opening `/` returns to the regular interface. This display option does not grant API privileges or change authorization.
+
 Independent Go module and Docker build context for the local НетДосуга ticket office. Run `go test ./...` or `docker build -t netdosuga-gateway .`; Docker runs the tests before compiling. Full-stack startup belongs to `platform/`.
 
 Swagger UI is embedded at `/swagger/` (`/swagger` redirects there). Its pinned local JavaScript and CSS need no CDN, npm build or additional container. `/openapi.yaml` serves the exact canonical `api/openapi.yaml` bytes as `application/json` because this OpenAPI document uses JSON syntax. Use Try it out on `POST /api/v1/auth/login` first. The browser manages the HttpOnly `nd_session` cookie for subsequent same-origin calls and `POST /api/v1/auth/logout`. Cookie values cannot be entered through Swagger's Authorize dialog. Vendor sources, version, license and checksums are recorded in `swagger/vendor/README.md`.
@@ -7,6 +9,21 @@ Swagger UI is embedded at `/swagger/` (`/swagger` redirects there). Its pinned l
 Startup requires `APP_ENV=local` and `MOCK_MODE=true`. Defaults: `HTTP_ADDR=:8080`, `ORDER_GRPC_ADDR=order-service:50051`, `ORDER_GRPC_TIMEOUT=3s`, `IDENTITY_BASE_URL=http://identity-service:8084`. The timeout must be positive. OTLP uses `OTEL_EXPORTER_OTLP_ENDPOINT=jaeger:4317`; service name defaults to `api-gateway`.
 
 The embedded interface at `/` needs no npm build. Anonymous visitors browse the catalogue. Actual identity-service sessions provide customer, vendor and moderator access. `/api/v1/auth/register`, `/login`, `/session` and `/logout` proxy identity operations; login and registration put the opaque token only in the HttpOnly, SameSite=Lax `nd_session` cookie. `COOKIE_SECURE=true` enables Secure for a TLS deployment. Explicit foreign Origin or cross-site Fetch-Site requests are rejected for mutations; JSON bodies are required. Local CLI requests may omit Origin. The local seed-account disclosure does not authenticate or change identity.
+
+The responsive UI uses embedded HTML/CSS/JavaScript and system fonts, with no frontend framework or CDN-hosted scripts. Optional event photos load from validated HTTPS URLs; decorative CSS artwork is the fallback. City/category filters go to the API; text search filters the returned catalogue (currently up to 200 offers). Buyer, organizer and moderator sections are shown according to the authenticated role. Login and event details use native modal dialogs with keyboard navigation and focus return. Event descriptions open from the catalogue, cart and expanded tickets without changing the current section. Loading, empty and failure states, visible focus, reduced-motion preferences and long titles are supported. Prices are formatted with one shared Intl formatter; user-provided text is rendered with textContent.
+
+Migration `008_event_details.sql` adds optional event date, venue, address and cover photo fields; organizers edit them in their cabinet. `platform/scripts/seed-demo-event-details.sql` explicitly refreshes only the three original demo events with fictional venues/addresses and illustrative photos. The three demo IDs have two extra Unsplash illustrations in the UI gallery; photographer/source links are displayed with each extra image. Other events retain their single configured cover. Galleries support previous/next buttons, keyboard arrows and native horizontal touch scrolling, with no autoplay. Supporting multiple persisted photos for arbitrary events would require a separate API/data-model change.
+
+The gateway embeds content hashes in its script/style URLs and sends revalidation headers so rebuilding the UI does not leave an older version in the browser cache.
+
+For browser-only UI regression checks without starting the services, run from the repository root:
+
+```powershell
+python -m pip install -r platform/tests/requirements-ui.txt
+python platform/tests/ui_browser.py
+```
+
+The runner uses an installed Edge/Chrome, or Chromium installed with `python -m playwright install chromium`; `--browser PATH` selects a browser explicitly. `--screenshots DIRECTORY` saves desktop/mobile and cabinet captures. Tests serve the real UI with isolated API fixtures, including mock/Sber payment states. They do not replace the full-stack acceptance commands in `platform/tests/README.md` or merchant verification.
 
 Shop routes form a fixed allowlist of gRPC commands. Cookie sessions become outgoing Authorization metadata. Incoming `X-Demo-Actor` and Authorization headers are not identity sources. Order-service independently validates sessions and roles. Only catalogue city/category query fields are forwarded. JSON object bodies are bounded to 64 KiB. Checkout requires an idempotency key. Shop calls have at least a five-second deadline so bounded payment-mock failures can return. UI prices are rubles and the API uses integer kopecks.
 

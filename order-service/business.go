@@ -290,6 +290,12 @@ func (b *business) command(ctx context.Context, r *api.ShopRequest, role string)
 				return nil, bad("INVALID_AMOUNT_OR_CAPACITY")
 			}
 			o, e = one(ctx, tx, "UPDATE business_offers SET title=$2,description=$3,city=$4,category=$5,price_cents=$6,capacity=$7,available=$8 WHERE id=$1 RETURNING *", r.Id, text(m, "title"), text(m, "description"), text(m, "city"), text(m, "category"), price, cap, cap-used)
+			if e == nil {
+				e = updateEventDetails(ctx, tx, r.Id, m)
+			}
+			if e == nil {
+				o, e = one(ctx, tx, "SELECT * FROM business_offers WHERE id=$1", r.Id)
+			}
 		}
 		if e != nil {
 			return nil, e
@@ -595,7 +601,7 @@ func migrate(ctx context.Context, pool *pgxpool.Pool) error {
 	if _, e = tx.Exec(ctx, "CREATE TABLE IF NOT EXISTS schema_migrations(version int PRIMARY KEY,applied_at timestamptz NOT NULL DEFAULT now())"); e != nil {
 		return e
 	}
-	for i, sql := range []string{migration, businessMigration, expiryMigration, paymentIntentMigration, refundIntentMigration, legacyPaidMigration, paymentLifecycleMigration} {
+	for i, sql := range []string{migration, businessMigration, expiryMigration, paymentIntentMigration, refundIntentMigration, legacyPaidMigration, paymentLifecycleMigration, eventDetailsMigration} {
 		var exists bool
 		if e = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=$1)", i+1).Scan(&exists); e != nil {
 			return e
