@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"embed"
 	"encoding/json"
 	"errors"
 	"example.com/netdosuga/gateway/api"
 	"example.com/netdosuga/gateway/internal/observe"
+	"fmt"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
@@ -23,6 +25,19 @@ import (
 
 //go:embed web/*
 var webFiles embed.FS
+
+// Content-derived URLs invalidate an older browser cache on every UI change.
+var webIndex = func() []byte {
+	data, _ := webFiles.ReadFile("web/index.html")
+	page := string(data)
+	for _, name := range []string{"app.js", "style.css"} {
+		asset, _ := webFiles.ReadFile("web/" + name)
+		digest := sha256.Sum256(asset)
+		page = strings.ReplaceAll(page, `"/`+name+`"`, fmt.Sprintf(`"/%s?v=%x"`, name, digest[:8]))
+	}
+	return []byte(page)
+}()
+
 var shopRoutes = map[string]string{
 	"GET /api/v1/shop/catalog":                    "catalog.list",
 	"GET /api/v1/shop/applications":               "applications.list",
@@ -170,11 +185,11 @@ func (g *gateway) registerShop(mux *http.ServeMux, metrics *observe.HTTPMetrics)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Referrer-Policy", "no-referrer")
-		data, _ := webFiles.ReadFile("web/index.html")
-		w.Write(data)
+		w.Write(webIndex)
 	})
 	for _, name := range []string{"app.js", "style.css"} {
 		mux.HandleFunc("GET /"+name, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", "no-cache")
 			if strings.HasSuffix(name, ".js") {
 				w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 			} else {
