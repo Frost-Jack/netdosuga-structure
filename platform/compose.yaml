@@ -157,6 +157,12 @@ services:
       OTEL_SERVICE_NAME: identity-service
       DATABASE_URL: postgres://demo:${POSTGRES_PASSWORD:-demo12345}@postgres:5432/demo?sslmode=disable&target_session_attrs=read-write
       MVP_SEED_PASSWORD: ${MVP_SEED_PASSWORD:-demo12345}
+      SESSION_TTL: ${IDENTITY_SESSION_TTL:-24h}
+      SESSION_CLEANUP_INTERVAL: ${IDENTITY_SESSION_CLEANUP_INTERVAL:-1h}
+      DATABASE_CONNECT_TIMEOUT: ${IDENTITY_DATABASE_CONNECT_TIMEOUT:-5s}
+      DATABASE_MAX_CONNS: ${IDENTITY_DATABASE_MAX_CONNS:-10}
+      DATABASE_MIN_CONNS: ${IDENTITY_DATABASE_MIN_CONNS:-0}
+      LOG_LEVEL: ${IDENTITY_LOG_LEVEL:-info}
     depends_on:
       postgres: {condition: service_healthy}
       jaeger: {condition: service_healthy}

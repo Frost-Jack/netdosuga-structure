@@ -33,7 +33,7 @@ func TestN01RegistrationBoundaries(t *testing.T) {
 				return
 			}
 			// A nil database ensures rejected input cannot enter a write path.
-			s := server{attempts: map[string]limitEntry{}}
+			s := server{service: newService(nil, time.Hour, 8), attempts: map[string]limitEntry{}}
 			body, err := json.Marshal(input)
 			if err != nil {
 				t.Fatal(err)
@@ -53,7 +53,7 @@ func TestN01RegistrationBoundaries(t *testing.T) {
 }
 
 func TestN04RegistrationRateLimitPerIP(t *testing.T) {
-	s := server{attempts: map[string]limitEntry{}}
+	s := server{service: newService(nil, time.Hour, 8), attempts: map[string]limitEntry{}}
 	attempt := func(ip, email string) int {
 		body, _ := json.Marshal(credentials{Email: email, Password: "short", Name: "User", Role: "customer"})
 		r := httptest.NewRequest("POST", "/v1/register", strings.NewReader(string(body)))
@@ -116,7 +116,7 @@ func TestBoundedAndTrailingJSON(t *testing.T) {
 	}
 }
 func TestLoginThrottleWindow(t *testing.T) {
-	s := &server{attempts: map[string]limitEntry{}}
+	s := &server{service: newService(nil, time.Hour, 8), attempts: map[string]limitEntry{}}
 	for n := 0; n < 20; n++ {
 		if !s.allowed("ip") {
 			t.Fatal(n)

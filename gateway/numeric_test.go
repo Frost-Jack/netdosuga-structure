@@ -31,6 +31,7 @@ func (c *exactNumberClient) Shop(_ context.Context, request *api.ShopRequest, _ 
 }
 
 func TestShopExactNumericLiterals(t *testing.T) {
+	mockShopIdentity(t)
 	for _, tc := range []struct {
 		name, field, literal, operation string
 		want                            int
@@ -51,6 +52,11 @@ func TestShopExactNumericLiterals(t *testing.T) {
 			g := &gateway{client: client, logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
 			r := httptest.NewRequest("POST", "/api/v1/shop/fixture", strings.NewReader(`{"`+tc.field+`":`+tc.literal+`}`))
 			r.Header.Set("Content-Type", "application/json")
+			role := "customer"
+			if tc.operation == "offers.update" {
+				role = "vendor"
+			}
+			shopAuthRequest(r, role)
 			w := httptest.NewRecorder()
 			g.shop(tc.operation)(w, r)
 			if client.request == nil {

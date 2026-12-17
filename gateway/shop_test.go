@@ -36,6 +36,7 @@ func (c *shopClient) Shop(ctx context.Context, r *api.ShopRequest, opts ...grpc.
 	return c.result, c.err
 }
 func TestShopMapping(t *testing.T) {
+	mockShopIdentity(t)
 	client := &shopClient{result: &api.ShopResponse{Status: 201, BodyJson: `{"order":{"id":"order-1"}}`, InstanceId: "order-b"}}
 	g := &gateway{client: client, timeout: time.Second}
 	mux := http.NewServeMux()
@@ -52,10 +53,17 @@ func TestShopMapping(t *testing.T) {
 		req.Header.Set("X-Demo-Actor", "customer-demo")
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Idempotency-Key", "key-1")
-		req.AddCookie(&http.Cookie{Name: "nd_session", Value: "private-session"})
+		role := "admin"
+		for _, candidate := range []string{"customer", "vendor", "admin"} {
+			if allowedShopRole(operation, candidate) {
+				role = candidate
+				break
+			}
+		}
+		shopAuthRequest(req, role)
 		w := httptest.NewRecorder()
 		mux.ServeHTTP(w, req)
-		if w.Code != 201 || client.request.Operation != operation || client.request.Actor != "" || client.authorization != "Bearer private-session" || client.request.IdempotencyKey != "key-1" {
+		if w.Code != 201 || client.request.Operation != operation || client.request.Actor != "" || client.authorization != "Bearer private-session-"+role || client.request.IdempotencyKey != "key-1" {
 			t.Fatalf("route %s: %d %+v", route, w.Code, client.request)
 		}
 		if strings.Contains(route, "{id}") && client.request.Id != "opaque-123" {

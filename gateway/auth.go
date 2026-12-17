@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -30,10 +31,10 @@ func mutationGuard(r *http.Request) bool {
 	if origin := r.Header.Get("Origin"); origin != "" {
 		u, err := url.Parse(origin)
 		scheme := "http"
-		if r.TLS != nil {
+		if secureCookie(r) {
 			scheme = "https"
 		}
-		if err != nil || u.Host != r.Host || u.Scheme != scheme || u.Path != "" || u.RawQuery != "" {
+		if err != nil || u.Host != r.Host || u.Scheme != scheme || u.Path != "" || u.RawQuery != "" || u.User != nil || u.Fragment != "" {
 			return false
 		}
 	}
@@ -42,6 +43,10 @@ func mutationGuard(r *http.Request) bool {
 	}
 	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	return err == nil && mediaType == "application/json"
+}
+
+func secureCookie(r *http.Request) bool {
+	return r.TLS != nil || observe.Env("COOKIE_SECURE", "false") == "true"
 }
 
 func (g *gateway) auth(operation string) http.HandlerFunc {
@@ -86,14 +91,17 @@ func (g *gateway) auth(operation string) http.HandlerFunc {
 			request.Header.Set("Authorization", "Bearer "+cookie.Value)
 		}
 		otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(request.Header))
-		response, err := (&http.Client{Timeout: 4 * time.Second, Transport: observe.HTTPTransport{}}).Do(request)
+		response, err := identityClient(4 * time.Second).Do(request)
 		if err != nil {
 			fail(502, "Сервис входа временно недоступен")
 			return
 		}
 		defer response.Body.Close()
-		if operation == "logout" {
-			http.SetCookie(w, &http.Cookie{Name: "nd_session", Value: "", Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: -1, Secure: observe.Env("COOKIE_SECURE", "false") == "true"})
+		if operation == "logout" && response.StatusCode == http.StatusNoContent {
+			http.SetCookie(w, &http.Cookie{Name: "nd_session", Value: "", Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: -1, Secure: secureCookie(r)})
+		}
+		if response.StatusCode == http.StatusTooManyRequests {
+			w.Header().Set("Retry-After", "60")
 		}
 		responseStatus = response.StatusCode
 		if response.StatusCode == 204 {
@@ -109,15 +117,75 @@ func (g *gateway) auth(operation string) http.HandlerFunc {
 			token, _ := data["session_token"].(string)
 			expires, _ := data["expires_at"].(string)
 			expiry, _ := time.Parse(time.RFC3339, expires)
-			if token == "" || expiry.IsZero() {
+			if token == "" || !expiry.After(time.Now()) {
 				fail(502, "Сервис не создал сессию")
 				return
 			}
-			http.SetCookie(w, &http.Cookie{Name: "nd_session", Value: token, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: max(1, int(time.Until(expiry).Seconds())), Expires: expiry, Secure: observe.Env("COOKIE_SECURE", "false") == "true"})
+			http.SetCookie(w, &http.Cookie{Name: "nd_session", Value: token, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: max(1, int(time.Until(expiry).Seconds())), Expires: expiry, Secure: secureCookie(r)})
 		}
 		delete(data, "session_token")
 		data["trace_id"] = span.SpanContext().TraceID().String()
 		w.WriteHeader(response.StatusCode)
 		json.NewEncoder(w).Encode(data)
 	}
+}
+
+func allowedShopRole(operation, role string) bool {
+	switch operation {
+	case "applications.list", "offers.list", "sales.get":
+		return role == "vendor" || role == "admin"
+	case "applications.create", "offers.update", "offers.publish", "tickets.redeem":
+		return role == "vendor"
+	case "applications.approve", "applications.reject":
+		return role == "admin"
+	case "orders.list", "orders.get":
+		return role == "customer" || role == "admin"
+	case "cart.get", "cart.add", "cart.remove", "orders.create", "orders.pay", "orders.cancel":
+		return role == "customer"
+	}
+	return false
+}
+
+// The business service independently validates the bearer before applying ownership rules.
+func validateShopSession(ctx context.Context, r *http.Request, operation string) (int, string) {
+	cookie, err := r.Cookie("nd_session")
+	if err != nil || len(cookie.Value) == 0 || len(cookie.Value) > 256 {
+		return 401, "UNAUTHENTICATED"
+	}
+	target := strings.TrimRight(observe.Env("IDENTITY_BASE_URL", "http://identity-service:8084"), "/") + "/v1/session"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return 503, "IDENTITY_UNAVAILABLE"
+	}
+	req.Header.Set("Authorization", "Bearer "+cookie.Value)
+	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(req.Header))
+	response, err := identityClient(time.Second).Do(req)
+	if err != nil {
+		return 503, "IDENTITY_UNAVAILABLE"
+	}
+	defer response.Body.Close()
+	if response.StatusCode == 401 {
+		return 401, "UNAUTHENTICATED"
+	}
+	if response.StatusCode != 200 {
+		return 503, "IDENTITY_UNAVAILABLE"
+	}
+	var session struct {
+		User struct {
+			ID   string `json:"id"`
+			Role string `json:"role"`
+		} `json:"user"`
+		ExpiresAt time.Time `json:"expires_at"`
+	}
+	if json.NewDecoder(io.LimitReader(response.Body, 4096)).Decode(&session) != nil || session.User.ID == "" || !session.ExpiresAt.After(time.Now()) {
+		return 401, "UNAUTHENTICATED"
+	}
+	if !allowedShopRole(operation, session.User.Role) {
+		return 403, "FORBIDDEN"
+	}
+	return 200, ""
+}
+
+func identityClient(timeout time.Duration) *http.Client {
+	return &http.Client{Timeout: timeout, Transport: observe.HTTPTransport{}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }

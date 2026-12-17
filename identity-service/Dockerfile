@@ -8,7 +8,6 @@ FROM alpine:3.22.2
 RUN addgroup -g 10001 app && adduser -D -u 10001 -G app app
 COPY --from=build /app /app
 USER 10001:10001
-EXPOSE 8084
+EXPOSE 8084 50054
 ENTRYPOINT ["/app"]
-
 

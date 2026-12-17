@@ -1,0 +1,45 @@
+syntax = "proto3";
+package netdosuga.identity.v1;
+option go_package = "example.com/netdosuga/identity-service/api;api";
+
+service IdentityService {
+  rpc Register(RegisterRequest) returns (SessionResponse);
+  rpc Login(LoginRequest) returns (SessionResponse);
+  rpc Logout(SessionRequest) returns (LogoutResponse);
+  rpc ValidateSession(SessionRequest) returns (SessionResponse);
+  rpc GetCurrentUser(SessionRequest) returns (SessionResponse);
+}
+
+message RegisterRequest {
+  string email = 1;
+  string password = 2;
+  string name = 3;
+  string role = 4;
+}
+
+message LoginRequest {
+  string email = 1;
+  string password = 2;
+}
+
+message SessionRequest {
+  string session_token = 1;
+}
+
+message User {
+  string id = 1;
+  string email = 2;
+  string name = 3;
+  // Existing role identifiers: customer, vendor, admin.
+  string role = 4;
+  string created_at = 5; // RFC3339
+}
+
+message SessionResponse {
+  User user = 1;
+  // Present only when a new session is created.
+  string session_token = 2;
+  string expires_at = 3; // RFC3339
+}
+
+message LogoutResponse {}
