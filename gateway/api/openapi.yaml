@@ -4478,6 +4478,23 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          },
+          "starts_at": {
+            "type": "string",
+            "description": "Optional RFC3339 start time; empty string clears it."
+          },
+          "venue": {
+            "type": "string",
+            "maxLength": 300
+          },
+          "address": {
+            "type": "string",
+            "maxLength": 300
+          },
+          "image_url": {
+            "type": "string",
+            "maxLength": 2048,
+            "description": "Optional HTTPS photo URL; empty string clears it."
           }
         },
         "required": []

@@ -56,6 +56,9 @@ var legacyPaidMigration string
 //go:embed migrations/007_payment_lifecycle.sql
 var paymentLifecycleMigration string
 
+//go:embed migrations/008_event_details.sql
+var eventDetailsMigration string
+
 type orderServer struct {
 	api.UnimplementedOrderServiceServer
 	business    *business
