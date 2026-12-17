@@ -28,7 +28,7 @@ def record_coverage(t, page):
 
 
 @contextmanager
-def page_for(t, actor=None, width=1440):
+def page_for(t, actor=None, width=1440, developer=False):
     from playwright.sync_api import expect, sync_playwright
 
     with sync_playwright() as playwright:
@@ -48,9 +48,9 @@ def page_for(t, actor=None, width=1440):
                 headers = {key: value for key, value in response.headers.items()
                            if key not in {"content-length", "content-encoding", "etag", "last-modified"}}
                 route.fulfill(status=response.status, headers=headers, body=t.stack.instrumented_js)
-            page.route("**/app.js", instrument)
+            page.route("**/app.js*", instrument)
         try:
-            page.goto("/", timeout=5000)
+            page.goto("/?dev=1" if developer else "/", timeout=5000)
             expect(page.locator("#title")).to_have_text("Каталог")
             yield page
         finally:
@@ -381,12 +381,12 @@ def browser_payment_diagnostics(t):
     t.actors("c1", "v1")
     a, _, order = t.control_order("PAID")
     ticket = next(item for item in order["tickets"] if item["offer_id"] == a)
-    with page_for(t, "c1") as page:
+    with page_for(t, "c1", developer=True) as page:
         select_view(page, "orders")
         page.get_by_role("button", name="Подробнее").click()
         panel = page.locator("#json").text_content()
         t.assertFalse(any(item["code"] in panel for item in order["tickets"]), "ticket code in diagnostics")
-    with page_for(t, "v1") as page:
+    with page_for(t, "v1", developer=True) as page:
         select_view(page, "sales")
         page.locator('#redeem input[name="code"]').fill(ticket["code"])
         page.get_by_role("button", name="Погасить билет").click()
@@ -457,7 +457,7 @@ def sber_browser_fixture(page, t, status="NOT_STARTED", refund=None, link=None):
 def browser_sber_cart_return(t):
     from playwright.sync_api import expect
     t.actors("c1")
-    with page_for(t, "c1") as page:
+    with page_for(t, "c1", developer=True) as page:
         state = sber_browser_fixture(page, t)
         select_view(page, "cart")
         expect(page.get_by_label("Сценарий оплаты")).to_have_count(0)
