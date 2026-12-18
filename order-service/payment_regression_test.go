@@ -53,7 +53,15 @@ func regressionDatabaseVersion(t *testing.T, version int) *pgxpool.Pool {
 			t.Fatal(err)
 		}
 	} else {
-		if _, err = db.Exec(ctx, migration+businessMigration+expiryMigration+paymentIntentMigration+refundIntentMigration+legacyPaidMigration+`CREATE TABLE schema_migrations(version int PRIMARY KEY,applied_at timestamptz NOT NULL DEFAULT now()); INSERT INTO schema_migrations(version) SELECT generate_series(1,6);`); err != nil {
+		var legacy string
+		for _, name := range []string{"001_demo_receipts.sql", "002_business.sql", "003_sessions_payments_expiry.sql", "004_payment_intents.sql", "005_refund_intents.sql", "006_legacy_paid_fixture.sql"} {
+			sql, e := migrationSQL(name)
+			if e != nil {
+				t.Fatal(e)
+			}
+			legacy += sql
+		}
+		if _, err = db.Exec(ctx, legacy+`CREATE TABLE schema_migrations(version int PRIMARY KEY,applied_at timestamptz NOT NULL DEFAULT now()); INSERT INTO schema_migrations(version) SELECT generate_series(1,6);`); err != nil {
 			t.Fatal(err)
 		}
 	}

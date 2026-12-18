@@ -9,6 +9,8 @@
     <title>НетДосуга · городская афиша</title>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' rx='12' fill='%23d65230'/%3E%3Cpath d='M12 28V12h5v6h6v-6h5v16h-5v-6h-6v6z' fill='%23fff'/%3E%3C/svg%3E" />
     <link rel="stylesheet" href="/style.css" />
+    <script defer src="/catalog.js"></script>
+    <script defer src="/admin.js"></script>
     <script defer src="/app.js"></script>
   </head>
   <body>
@@ -31,6 +33,7 @@
         <button data-view="applications" hidden>Заявки</button>
         <button data-view="offers" hidden>Мои события</button>
         <button data-view="sales" hidden>Продажи</button>
+        <button data-view="admin" hidden>Админка</button>
         <span class="nav-caption">Ваш следующий выход в город</span>
       </nav>
     </div>
@@ -75,6 +78,12 @@
         <label>Название события<input name="title" required maxlength="300" /></label>
         <label>Город<input name="city" required maxlength="300" /></label>
         <label>Категория<input name="category" required maxlength="300" /></label>
+        <label>ИНН<input name="inn" required inputmode="numeric" /></label>
+        <label>ОГРН<input name="ogrn" required inputmode="numeric" /></label>
+        <label>Юридический адрес<input name="address" required maxlength="300" /></label>
+        <label>Контактное лицо<input name="contact_person" required maxlength="300" /></label>
+        <label>БИК<input name="bik" required inputmode="numeric" /></label>
+        <label>Расчётный счёт<input name="account" required inputmode="numeric" /></label>
         <button class="primary">Отправить на проверку</button>
       </form>
       <div id="content" aria-live="polite" aria-busy="true"></div>
