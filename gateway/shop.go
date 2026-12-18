@@ -125,6 +125,12 @@ func (g *gateway) shop(operation string) http.HandlerFunc {
 				}
 			}
 		}
+		if !callback && operation != "catalog.list" {
+			if code, reason := validateShopSession(ctx, r, operation); code != 200 {
+				fail(code, reason, reason)
+				return
+			}
+		}
 		requestPayload = body
 		encoded, _ := json.Marshal(body)
 		// Business transactions include the payment mock's own bounded deadline.
@@ -174,7 +180,7 @@ func (g *gateway) shop(operation string) http.HandlerFunc {
 	}
 }
 func (g *gateway) registerShop(mux *http.ServeMux, metrics *observe.HTTPMetrics) {
-	for route, operation := range map[string]string{"POST /api/v1/auth/login": "login", "POST /api/v1/auth/register": "register", "POST /api/v1/auth/logout": "logout", "GET /api/v1/auth/session": "session"} {
+	for route, operation := range map[string]string{"POST /api/v1/auth/login": "login", "POST /api/v1/auth/register": "register", "POST /api/v1/auth/logout": "logout", "GET /api/v1/auth/session": "session", "GET /api/v1/auth/me": "session"} {
 		mux.Handle(route, metrics.Wrap(strings.SplitN(route, " ", 2)[1], g.auth(operation)))
 	}
 	for route, operation := range shopRoutes {

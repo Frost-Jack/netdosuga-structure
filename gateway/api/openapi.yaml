@@ -4114,11 +4114,26 @@
           "200": {
             "description": "Successful identity operation"
           },
+          "400": {
+            "description": "Invalid input"
+          },
           "401": {
             "description": "Invalid credentials or session"
           },
           "403": {
             "description": "Cross-site mutation rejected"
+          },
+          "429": {
+            "description": "Too many requests"
+          },
+          "500": {
+            "description": "Internal identity error"
+          },
+          "502": {
+            "description": "Identity dependency unavailable"
+          },
+          "503": {
+            "description": "Identity storage unavailable"
           }
         },
         "requestBody": {
@@ -4155,11 +4170,29 @@
           "201": {
             "description": "Successful identity operation"
           },
+          "400": {
+            "description": "Invalid input"
+          },
           "401": {
             "description": "Invalid credentials or session"
           },
           "403": {
             "description": "Cross-site mutation rejected"
+          },
+          "409": {
+            "description": "Email already registered"
+          },
+          "429": {
+            "description": "Too many requests"
+          },
+          "500": {
+            "description": "Internal identity error"
+          },
+          "502": {
+            "description": "Identity dependency unavailable"
+          },
+          "503": {
+            "description": "Identity storage unavailable"
           }
         },
         "requestBody": {
@@ -4213,6 +4246,46 @@
           },
           "403": {
             "description": "Cross-site mutation rejected"
+          },
+          "500": {
+            "description": "Internal identity error"
+          },
+          "502": {
+            "description": "Identity dependency unavailable"
+          },
+          "503": {
+            "description": "Identity storage unavailable"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ]
+      }
+    },
+    "/api/v1/auth/me": {
+      "get": {
+        "operationId": "authCurrentUser",
+        "description": "HttpOnly SameSite=Lax session cookie; session tokens are never returned in JSON. Cross-site mutations are rejected.",
+        "responses": {
+          "200": {
+            "description": "Successful identity operation"
+          },
+          "401": {
+            "description": "Invalid credentials or session"
+          },
+          "403": {
+            "description": "Cross-site mutation rejected"
+          },
+          "500": {
+            "description": "Internal identity error"
+          },
+          "502": {
+            "description": "Identity dependency unavailable"
+          },
+          "503": {
+            "description": "Identity storage unavailable"
           }
         },
         "security": [
@@ -4228,13 +4301,19 @@
         "description": "HttpOnly SameSite=Lax session cookie; session tokens are never returned in JSON. Cross-site mutations are rejected.",
         "responses": {
           "204": {
-            "description": "Successful identity operation"
-          },
-          "401": {
-            "description": "Invalid credentials or session"
+            "description": "Session revoked or already absent"
           },
           "403": {
             "description": "Cross-site mutation rejected"
+          },
+          "500": {
+            "description": "Internal identity error"
+          },
+          "502": {
+            "description": "Identity dependency unavailable"
+          },
+          "503": {
+            "description": "Identity storage unavailable"
           }
         },
         "security": [

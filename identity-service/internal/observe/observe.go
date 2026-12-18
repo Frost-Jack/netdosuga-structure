@@ -46,7 +46,11 @@ func Duration(key string, fallback time.Duration) (time.Duration, error) {
 	return d, nil
 }
 func Logger(service string) *slog.Logger {
-	return slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
+	var level slog.Level
+	if err := level.UnmarshalText([]byte(Env("LOG_LEVEL", "info"))); err != nil {
+		level = slog.LevelInfo
+	}
+	return slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: level, ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
 		if a.Key == slog.TimeKey {
 			a.Key = "timestamp"
 		}
@@ -67,7 +71,11 @@ func Error(ctx context.Context, err error) {
 	s.SetStatus(codes.Error, "operation failed")
 }
 func Tracing(ctx context.Context, service string) (func(context.Context) error, error) {
-	exporter, err := otlptracegrpc.New(ctx, otlptracegrpc.WithEndpoint(Env("OTEL_EXPORTER_OTLP_ENDPOINT", "jaeger:4317")), otlptracegrpc.WithInsecure())
+	options := []otlptracegrpc.Option{otlptracegrpc.WithEndpoint(Env("OTEL_EXPORTER_OTLP_ENDPOINT", "jaeger:4317"))}
+	if Env("APP_ENV", "local") != "production" {
+		options = append(options, otlptracegrpc.WithInsecure())
+	}
+	exporter, err := otlptracegrpc.New(ctx, options...)
 	if err != nil {
 		return nil, err
 	}

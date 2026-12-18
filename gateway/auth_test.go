@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"example.com/netdosuga/gateway/api"
 	"example.com/netdosuga/gateway/internal/observe"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.opentelemetry.io/otel"
@@ -14,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -133,5 +135,109 @@ func TestAuthRoutesMetricsAndErrorSpan(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("auth route missing fixed-label request metric")
+	}
+}
+
+func mockShopIdentity(t *testing.T) {
+	t.Helper()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		role, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer private-session-")
+		if !ok {
+			w.WriteHeader(401)
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{"user": map[string]string{"id": "verified-user", "role": role}, "expires_at": time.Now().Add(time.Hour)})
+	}))
+	t.Cleanup(upstream.Close)
+	t.Setenv("IDENTITY_BASE_URL", upstream.URL)
+}
+
+func shopAuthRequest(r *http.Request, role string) *http.Request {
+	r.AddCookie(&http.Cookie{Name: "nd_session", Value: "private-session-" + role})
+	return r
+}
+
+func TestShopIdentityAuthorization(t *testing.T) {
+	mockShopIdentity(t)
+	client := &shopClient{result: &api.ShopResponse{Status: 200, BodyJson: `{}`}}
+	g := &gateway{client: client}
+	for _, tc := range []struct {
+		role string
+		want int
+	}{{"", 401}, {"customer", 403}, {"vendor", 403}, {"admin", 200}} {
+		client.request = nil
+		r := httptest.NewRequest("POST", "/api/v1/shop/applications/x/approve", strings.NewReader(`{"role":"admin","user_id":"admin-demo"}`))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Authorization", "Bearer private-session-admin")
+		r.Header.Set("X-Demo-Actor", "admin-demo")
+		if tc.role != "" {
+			shopAuthRequest(r, tc.role)
+		}
+		w := httptest.NewRecorder()
+		g.shop("applications.approve")(w, r)
+		if w.Code != tc.want || (client.request != nil) != (tc.want == 200) {
+			t.Fatalf("role %s: %d", tc.role, w.Code)
+		}
+	}
+	unavailable := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(503) }))
+	defer unavailable.Close()
+	t.Setenv("IDENTITY_BASE_URL", unavailable.URL)
+	client.request = nil
+	w := httptest.NewRecorder()
+	g.shop("orders.list")(w, shopAuthRequest(httptest.NewRequest("GET", "/api/v1/shop/orders", nil), "customer"))
+	if w.Code != 503 || client.request != nil {
+		t.Fatal("identity failure did not fail closed")
+	}
+}
+
+func TestCurrentUserAndLogoutCookie(t *testing.T) {
+	var logoutStatus atomic.Int32
+	logoutStatus.Store(503)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer current-token" {
+			w.WriteHeader(401)
+			return
+		}
+		switch r.URL.Path {
+		case "/v1/session":
+			json.NewEncoder(w).Encode(map[string]any{"user": map[string]string{"id": "current", "role": "customer"}, "expires_at": time.Now().Add(time.Hour)})
+		case "/v1/logout":
+			if logoutStatus.Load() == 204 {
+				w.WriteHeader(204)
+				return
+			}
+			w.WriteHeader(int(logoutStatus.Load()))
+			json.NewEncoder(w).Encode(map[string]string{"code": "UNAVAILABLE"})
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer upstream.Close()
+	t.Setenv("IDENTITY_BASE_URL", upstream.URL)
+	g := &gateway{}
+	mux := http.NewServeMux()
+	g.registerShop(mux, observe.NewHTTPMetrics("auth-current-test"))
+	for _, tc := range []struct {
+		method, path string
+		status       int
+	}{{"GET", "/api/v1/auth/me", 200}, {"POST", "/api/v1/auth/logout", 503}, {"POST", "/api/v1/auth/logout", 204}} {
+		if tc.status == 204 {
+			logoutStatus.Store(204)
+		}
+		r := httptest.NewRequest(tc.method, tc.path, nil)
+		r.AddCookie(&http.Cookie{Name: "nd_session", Value: "current-token"})
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		if w.Code != tc.status {
+			t.Fatalf("status %d, want %d", w.Code, tc.status)
+		}
+		cookies := w.Result().Cookies()
+		if tc.status == 204 {
+			if len(cookies) != 1 || cookies[0].MaxAge >= 0 || cookies[0].Value != "" {
+				t.Fatal("logout did not remove cookie")
+			}
+		} else if len(cookies) != 0 {
+			t.Fatal("unexpected cookie change")
+		}
 	}
 }

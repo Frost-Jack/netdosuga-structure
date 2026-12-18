@@ -11,13 +11,14 @@ import (
 )
 
 func TestPaymentResponsePrivacy(t *testing.T) {
+	mockShopIdentity(t)
 	client := &shopClient{result: &api.ShopResponse{Status: 200, BodyJson: `{"order":{"status":"RESERVED"}}`}}
 	g := &gateway{client: client}
 	mux := http.NewServeMux()
 	g.registerShop(mux, observe.NewHTTPMetrics("privacy-test"))
 	for _, path := range []string{"/", "/?payment_return=1", "/api/v1/shop/orders"} {
 		w := httptest.NewRecorder()
-		mux.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+		mux.ServeHTTP(w, shopAuthRequest(httptest.NewRequest("GET", path, nil), "customer"))
 		if w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("Referrer-Policy") != "no-referrer" {
 			t.Errorf("payment page/response lacks privacy headers: status=%d", w.Code)
 		}
@@ -78,6 +79,7 @@ func TestSberCallbackBoundary(t *testing.T) {
 }
 
 func TestSberPaymentURLBoundary(t *testing.T) {
+	mockShopIdentity(t)
 	valid := "https://ecomtest.sberbank.ru/pp/pay_ru?orderId=a67b0ced-c9a4-4cfb-bce3-b9595afaafc1"
 	for _, tc := range []struct {
 		name, link string
@@ -99,7 +101,7 @@ func TestSberPaymentURLBoundary(t *testing.T) {
 			client := &shopClient{result: &api.ShopResponse{Status: 200, BodyJson: `{"order":{"status":"RESERVED","payment":{"provider":"sber","environment":"test","status":"PENDING","form_url":"` + tc.link + `"}}}`}}
 			g := &gateway{client: client}
 			w := httptest.NewRecorder()
-			g.shop("orders.get")(w, httptest.NewRequest("GET", "/api/v1/shop/orders/order", nil))
+			g.shop("orders.get")(w, shopAuthRequest(httptest.NewRequest("GET", "/api/v1/shop/orders/order", nil), "customer"))
 			if w.Code != tc.want {
 				t.Fatalf("payment URL boundary status=%d, expected=%d", w.Code, tc.want)
 			}
@@ -111,6 +113,7 @@ func TestSberPaymentURLBoundary(t *testing.T) {
 }
 
 func TestSberLinkStateBoundary(t *testing.T) {
+	mockShopIdentity(t)
 	for _, tc := range []struct{ name, status, payment, refund string }{
 		{"cancelled", "CANCELLED", `"status":"PENDING"`, ""},
 		{"expired", "EXPIRED", `"status":"DECLINED","final":false`, ""},
@@ -122,7 +125,7 @@ func TestSberLinkStateBoundary(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			client := &shopClient{result: &api.ShopResponse{Status: 200, BodyJson: `{"payment_mode":"sber-test","order":{"status":"` + tc.status + `","payment":{"provider":"sber","environment":"test",` + tc.payment + `,"form_url":"https://ecomtest.sberbank.ru/pp/pay_ru?orderId=a67b0ced-c9a4-4cfb-bce3-b9595afaafc1"}` + tc.refund + `}}`}}
 			w := httptest.NewRecorder()
-			(&gateway{client: client}).shop("orders.get")(w, httptest.NewRequest("GET", "/api/v1/shop/orders/order", nil))
+			(&gateway{client: client}).shop("orders.get")(w, shopAuthRequest(httptest.NewRequest("GET", "/api/v1/shop/orders/order", nil), "customer"))
 			if w.Code != 502 || strings.Contains(w.Body.String(), "form_url") || strings.Contains(w.Body.String(), "ecomtest.sberbank.ru") {
 				t.Fatal("inactive or incompatible attempt exposed a payment link")
 			}
